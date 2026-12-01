@@ -37,21 +37,26 @@ cd "$SCRIPT_DIR" || exit 1
 
 echo -e "${BLUE}▶ [1/5] Проверка и установка системных зависимостей...${NC}"
 if command -v apt-get >/dev/null 2>&1; then
-    $SUDO apt-get update -qq >/dev/null 2>&1 || true
-    $SUDO apt-get install -y -qq curl git ca-certificates gnupg >/dev/null 2>&1 || true
+    echo -e "  ${CYAN}• Обновляем список пакетов (apt-get update)...${NC}"
+    $SUDO apt-get update -qq || true
+    echo -e "  ${CYAN}• Устанавливаем curl, git, ca-certificates, gnupg...${NC}"
+    DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y curl git ca-certificates gnupg || true
 fi
 
 # Проверка и установка Docker
 echo -e "${BLUE}▶ [2/5] Проверка окружения Docker...${NC}"
 if ! command -v docker >/dev/null 2>&1; then
     echo -e "${YELLOW}Docker не найден. Устанавливаем официальный Docker...${NC}"
-    curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-    $SUDO sh /tmp/get-docker.sh >/dev/null 2>&1
+    echo -e "  ${CYAN}• Скачиваем официальный скрипт установки с get.docker.com...${NC}"
+    curl -fSL https://get.docker.com -o /tmp/get-docker.sh
+    echo -e "  ${CYAN}• Запускаем установку Docker (обычно занимает 1–3 минуты):${NC}"
+    $SUDO sh /tmp/get-docker.sh
     rm -f /tmp/get-docker.sh
-    $SUDO systemctl enable --now docker >/dev/null 2>&1
+    echo -e "  ${CYAN}• Включаем и запускаем службу Docker...${NC}"
+    $SUDO systemctl enable --now docker
     echo -e "${GREEN}✓ Docker успешно установлен!${NC}"
 else
-    echo -e "${GREEN}✓ Docker уже установлен.${NC}"
+    echo -e "${GREEN}✓ Docker уже установлен.$(docker --version 2>/dev/null | sed 's/^/ (/; s/$/)/')${NC}"
 fi
 
 # Проверка Docker Compose (плагин compose или standalone)
@@ -63,7 +68,8 @@ elif command -v docker-compose >/dev/null 2>&1; then
 else
     echo -e "${YELLOW}Устанавливаем Docker Compose плагин...${NC}"
     if command -v apt-get >/dev/null 2>&1; then
-        $SUDO apt-get install -y -qq docker-compose-plugin >/dev/null 2>&1
+        echo -e "  ${CYAN}• Устанавливаем docker-compose-plugin...${NC}"
+        DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y docker-compose-plugin
         DOCKER_COMPOSE="docker compose"
     fi
 fi
@@ -189,10 +195,13 @@ echo -e "${GREEN}✓ Глобальная команда ${BOLD}santa${NC}${GREE
 # Сборка и запуск контейнера
 echo ""
 echo -e "${BLUE}▶ [5/5] Сборка и запуск бота в Docker...${NC}"
+echo -e "  ${CYAN}• Останавливаем старый контейнер (если был запущен)...${NC}"
 $DOCKER_COMPOSE down >/dev/null 2>&1 || true
+echo -e "  ${CYAN}• Собираем образ и запускаем контейнер:${NC}"
 $DOCKER_COMPOSE up -d --build
 
 # Проверка статуса запуска
+echo -e "  ${CYAN}• Проверяем статус запуска контейнера...${NC}"
 sleep 3
 if [ -n "$($DOCKER_COMPOSE ps --status running -q 2>/dev/null)" ]; then
     echo ""
