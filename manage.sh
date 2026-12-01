@@ -12,6 +12,7 @@
 #   ./manage.sh backup     - создать бэкап БД
 #   ./manage.sh restore    - восстановить БД из бэкапа
 #   ./manage.sh update     - обновить из репозитория GitHub
+#   ./manage.sh uninstall  - удалить бота с сервера
 # ==============================================================================
 
 # Определение директории проекта (с надежным разрешением всех симлинков)
@@ -299,6 +300,48 @@ cmd_update() {
     fi
 }
 
+cmd_uninstall() {
+    echo -e "${RED}${BOLD}--- Удаление бота с сервера ---${NC}"
+    echo -e "${YELLOW}Будут выполнены следующие действия:${NC}"
+    echo -e "  • Остановка и удаление Docker-контейнера и образа бота"
+    echo -e "  • Удаление глобальной команды ${BOLD}/usr/local/bin/santa${NC}"
+    echo -e "  • При вашем подтверждении — удаление папки ${BOLD}$SCRIPT_DIR${NC} (включая .env, data/ и backups/)"
+    echo ""
+    read -rp "Продолжить удаление бота? (y/N): " confirm_uninstall
+    if [[ ! "$confirm_uninstall" =~ ^[yYдД]$ ]]; then
+        echo -e "${YELLOW}Удаление отменено.${NC}"
+        return
+    fi
+
+    echo -e "${YELLOW}1. Останавливаем и удаляем контейнер и образ Docker...${NC}"
+    $DOCKER_COMPOSE down --rmi local --remove-orphans
+
+    echo -e "${YELLOW}2. Удаляем глобальную команду santa...${NC}"
+    if [ -e "/usr/local/bin/santa" ]; then
+        if [ "$EUID" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+            sudo rm -f /usr/local/bin/santa
+        else
+            rm -f /usr/local/bin/santa
+        fi
+        echo -e "${GREEN}✓ Команда santa удалена.${NC}"
+    else
+        echo -e "${CYAN}• Команда /usr/local/bin/santa не найдена.${NC}"
+    fi
+
+    echo ""
+    read -rp "Удалить также папку проекта $SCRIPT_DIR (включая базу данных и бэкапы)? (y/N): " confirm_files
+    if [[ "$confirm_files" =~ ^[yYдД]$ ]]; then
+        local target_dir="$SCRIPT_DIR"
+        cd /tmp 2>/dev/null || cd /
+        rm -rf "$target_dir"
+        echo -e "${GREEN}✅ Папка $target_dir удалена. Бот полностью удалён с сервера!${NC}"
+    else
+        echo -e "${GREEN}✅ Контейнер, образ и команда santa удалены.${NC}"
+        echo -e "${CYAN}• Файлы и база данных сохранены в: $SCRIPT_DIR${NC}"
+    fi
+    exit 0
+}
+
 interactive_menu() {
     while true; do
         show_header
@@ -319,9 +362,10 @@ interactive_menu() {
         echo -e "  ${BOLD}7)${NC} 💾 Создать резервную копию базы данных (бэкап)"
         echo -e "  ${BOLD}8)${NC} 📂 Восстановить базу данных из бэкапа"
         echo -e "  ${BOLD}9)${NC} 🚀 Обновить бота с GitHub (pull & rebuild)"
+        echo -e "  ${BOLD}10)${NC} 🗑️  Удалить бота с сервера"
         echo -e "  ${BOLD}0)${NC} 🚪 Выход"
         echo ""
-        read -rp "Выберите действие [0-9]: " choice
+        read -rp "Выберите действие [0-10]: " choice
 
         case "$choice" in
             1)
@@ -357,6 +401,11 @@ interactive_menu() {
                 ;;
             9)
                 cmd_update
+                read -rp "Нажмите Enter для продолжения..."
+                ;;
+            10)
+                clear
+                cmd_uninstall
                 read -rp "Нажмите Enter для продолжения..."
                 ;;
             0|q|Q)
@@ -400,15 +449,18 @@ case "$1" in
     update)
         cmd_update
         ;;
+    uninstall)
+        cmd_uninstall
+        ;;
     help|--help|-h)
-        echo "Использование: $0 [status|start|stop|restart|logs|backup|restore|env|update]"
+        echo "Использование: $0 [status|start|stop|restart|logs|backup|restore|env|update|uninstall]"
         ;;
     "")
         interactive_menu
         ;;
     *)
         echo -e "${RED}Неизвестная команда: $1${NC}"
-        echo "Использование: $0 [status|start|stop|restart|logs|backup|restore|env|update]"
+        echo "Использование: $0 [status|start|stop|restart|logs|backup|restore|env|update|uninstall]"
         exit 1
         ;;
 esac

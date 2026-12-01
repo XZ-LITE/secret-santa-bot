@@ -220,6 +220,7 @@ if [ -n "$($DOCKER_COMPOSE ps --status running -q 2>/dev/null)" ]; then
     echo -e "  ${BOLD}santa stop${NC}     - остановить бота"
     echo -e "  ${BOLD}santa backup${NC}   - создать бэкап базы данных"
     echo -e "  ${BOLD}santa update${NC}   - скачать обновление с GitHub и перезапустить"
+    echo -e "  ${BOLD}santa uninstall${NC} - удалить бота с сервера"
     echo ""
     echo -e "${YELLOW}База данных и бэкапы сохраняются в папках:${NC}"
     echo -e "  $SCRIPT_DIR/data/"
