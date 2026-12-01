@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import datetime
@@ -8,7 +9,7 @@ import logging
 from functools import wraps
 from typing import Dict, Optional, Tuple, List
 import aiofiles
-import pandas as pd
+from openpyxl import Workbook
 
 from config import BACKUP_DIR, INITIAL_ALLOWED_USERS, DB_PATH, ADMIN_IDS
 from utils import format_wish_links, get_default_registration_deadline
@@ -26,8 +27,14 @@ class Database:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._mutation_lock = asyncio.Lock()
+        self._read_lock = asyncio.Lock()
+        self._cache: Optional[Dict] = None
         self._ensure_db_dir()
         self._ensure_backup_dir()
+
+    def invalidate_cache(self) -> None:
+        """Сбрасывает кэш базы данных в памяти"""
+        self._cache = None
     
     def _ensure_db_dir(self):
         """Создает директорию для БД если её нет"""
@@ -40,6 +47,16 @@ class Database:
         os.makedirs(BACKUP_DIR, exist_ok=True)
     
     async def _read_db(self) -> Dict:
+        """Возвращает копию БД из кэша в памяти или загружает её с диска"""
+        if self._cache is not None:
+            return copy.deepcopy(self._cache)
+        async with self._read_lock:
+            if self._cache is not None:
+                return copy.deepcopy(self._cache)
+            self._cache = await self._load_from_disk()
+            return copy.deepcopy(self._cache)
+
+    async def _load_from_disk(self) -> Dict:
         """Читает базу данных из JSON файла"""
         try:
             async with aiofiles.open(self.db_path, 'r', encoding='utf-8') as f:
@@ -136,6 +153,7 @@ class Database:
             async with aiofiles.open(temp_path, 'w', encoding='utf-8') as f:
                 await f.write(json.dumps(data, indent=2, ensure_ascii=False))
             os.replace(temp_path, self.db_path)
+            self._cache = copy.deepcopy(data)
         except Exception as e:
             try:
                 os.remove(temp_path)
@@ -589,7 +607,27 @@ class Database:
         for user_id_str, user_data in data["users"].items():
             if user_data.get("gift_to_user_id") == receiver_id:
                 return False
-        
+
+        # Проверяем до мутации, не останется ли тупиковый случай (1 участник сам себе)
+        simulated_receivers = {
+            user_data.get("gift_to_user_id")
+            for user_data in data["users"].values()
+            if user_data.get("gift_to_user_id") is not None
+        }
+        simulated_receivers.add(receiver_id)
+        remaining_givers = [
+            user_id for user_id in participants
+            if user_id != giver_id and not data["users"].get(str(user_id), {}).get("gift_to_user_id")
+        ]
+        remaining_receivers = [
+            user_id for user_id in participants
+            if user_id not in simulated_receivers
+        ]
+        if len(remaining_givers) != len(remaining_receivers):
+            return False
+        if len(remaining_givers) == 1 and remaining_givers[0] == remaining_receivers[0]:
+            return False
+
         receiver_data = data["users"][str(receiver_id)]
         receiver_gender = receiver_data["gender"]
         receiver_name = receiver_data.get("display_name") or receiver_data.get("username", f"ID {receiver_id}")
@@ -597,24 +635,6 @@ class Database:
         data["users"][str(giver_id)]["gift_to_user_id"] = receiver_id
         data["users"][str(giver_id)]["gift_to_gender"] = receiver_gender
         data["users"][str(giver_id)]["gift_to_name"] = receiver_name
-
-        already_receivers = {
-            user_data.get("gift_to_user_id")
-            for user_data in data["users"].values()
-            if user_data.get("gift_to_user_id") is not None
-        }
-        remaining_givers = [
-            user_id for user_id in participants
-            if not data["users"].get(str(user_id), {}).get("gift_to_user_id")
-        ]
-        remaining_receivers = [
-            user_id for user_id in participants
-            if user_id not in already_receivers
-        ]
-        if len(remaining_givers) != len(remaining_receivers):
-            return False
-        if len(remaining_givers) == 1 and remaining_givers[0] == remaining_receivers[0]:
-            return False
         
         if "manual_distributions" not in data:
             data["manual_distributions"] = []
@@ -776,12 +796,38 @@ class Database:
         
         return backup_path
     
+    @staticmethod
+    def _write_excel_sync(excel_path: str, headers: List[str], rows: List[List]) -> None:
+        """Синхронно формирует и сохраняет Excel-файл через openpyxl"""
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Участники"
+        ws.append(headers)
+        for row in rows:
+            ws.append(row)
+
+        for column in ws.columns:
+            max_length = 0
+            column_letter = column[0].column_letter
+            for cell in column:
+                try:
+                    if cell.value is not None:
+                        cell_len = len(str(cell.value))
+                        if cell_len > max_length:
+                            max_length = cell_len
+                except Exception:
+                    pass
+            ws.column_dimensions[column_letter].width = min(max(max_length + 2, 10), 50)
+
+        wb.save(excel_path)
+
     async def export_to_excel(self) -> str:
         """Экспортирует данные в Excel"""
         data = await self._read_db()
         users = data.get("users", {})
         
         excel_data = []
+        has_distributions = False
         for user_id, user_data in users.items():
             row = {
                 "ID": user_id,
@@ -799,32 +845,25 @@ class Database:
             row["Ссылки"] = format_wish_links(wish_link, escape=False) if wish_link else "Нет ссылок"
             
             if user_data.get("gift_to_user_id"):
+                has_distributions = True
                 row["Дарит ID"] = user_data["gift_to_user_id"]
                 row["Дарит имя"] = user_data.get("gift_to_name", "")
                 row["Дарит полу"] = "Мужской" if user_data.get("gift_to_gender") == "male" else "Женский"
             
             excel_data.append(row)
         
-        df = pd.DataFrame(excel_data)
+        headers = [
+            "ID", "Имя", "Отображаемое имя", "Ключ", "Пол",
+            "Желание", "Изменений желания", "Смена пола", "Дата регистрации", "Ссылки"
+        ]
+        if has_distributions:
+            headers.extend(["Дарит ID", "Дарит имя", "Дарит полу"])
+        rows = [[row.get(h, "") for h in headers] for row in excel_data]
+
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         excel_path = os.path.join(BACKUP_DIR, f"export_{timestamp}.xlsx")
         
-        with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
-            df.to_excel(writer, sheet_name='Участники', index=False)
-            
-            worksheet = writer.sheets['Участники']
-            for column in worksheet.columns:
-                max_length = 0
-                column_letter = column[0].column_letter
-                for cell in column:
-                    try:
-                        if cell.value and len(str(cell.value)) > max_length:
-                            max_length = len(str(cell.value))
-                    except Exception:
-                        pass
-                adjusted_width = min(max(max_length + 2, 10), 50)
-                worksheet.column_dimensions[column_letter].width = adjusted_width
-        
+        await asyncio.to_thread(self._write_excel_sync, excel_path, headers, rows)
         return excel_path
     
     @serialize_mutations
