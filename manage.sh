@@ -285,7 +285,7 @@ cmd_update() {
     fi
 
     echo -e "${YELLOW}1. Получение последних изменений (git pull)...${NC}"
-    (cd "$SCRIPT_DIR" && git pull)
+    (cd "$SCRIPT_DIR" && git -c core.fileMode=false pull)
     if [ $? -ne 0 ]; then
         echo -e "${RED}❌ Ошибка при выполнении git pull.${NC}"
         return

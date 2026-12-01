@@ -183,6 +183,9 @@ echo -e "${GREEN}✓ Файл .env успешно сохранен!${NC}"
 # Настройка скрипта управления и глобальной команды santa
 echo ""
 echo -e "${CYAN}${BOLD}▶ [4/5] Настройка панели управления...${NC}"
+if [ -d ".git" ]; then
+    git config core.fileMode false >/dev/null 2>&1 || true
+fi
 chmod +x manage.sh
 
 # Создаем глобальную команду santa в /usr/local/bin
