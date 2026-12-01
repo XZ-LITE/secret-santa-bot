@@ -82,8 +82,6 @@ ALL_EMOJIS_BY_CHAR: Dict[str, Tuple[str, str]] = {}
 def _load_all_emojis():
     possible_paths = [
         os.path.join(os.path.dirname(__file__), "data", "emojis_id.txt"),
-        os.path.join(os.path.dirname(__file__), "..", "Desktop", "id.txt"),
-        r"e:\XZ_L1TE\Desktop\id.txt"
     ]
     txt_path = None
     for p in possible_paths:

@@ -78,9 +78,33 @@ cmd_status() {
         echo -e "Состояние: ${RED}🔴 ОСТАНОВЛЕН (Stopped)${NC}\n"
     fi
 
-    if [ -f "data/database.json" ]; then
+    if [ -f "data/database.db" ]; then
         echo ""
-        echo -e "${YELLOW}База данных:${NC}"
+        echo -e "${YELLOW}База данных (SQLite):${NC}"
+        python3 -c "
+import sqlite3
+try:
+    conn = sqlite3.connect('data/database.db')
+    cur = conn.cursor()
+    users = cur.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+    allowed = cur.execute('SELECT COUNT(*) FROM allowed_users').fetchone()[0]
+    row_total = cur.execute(\"SELECT value FROM settings WHERE key='total_participants'\").fetchone()
+    total = row_total[0] if row_total else '?'
+    row_dist = cur.execute(\"SELECT value FROM meta WHERE key='auto_distribution_done'\").fetchone()
+    dist = 'Да' if (row_dist and row_dist[0] == '1') else 'Нет'
+    row_dl = cur.execute(\"SELECT value FROM settings WHERE key='registration_deadline'\").fetchone()
+    deadline = row_dl[0] if row_dl else 'по умолчанию'
+    conn.close()
+    print(f'• Зарегистрировано участников: {users}/{total}')
+    print(f'• В списке доступа (whitelist): {allowed}')
+    print(f'• Распределение завершено: {dist}')
+    print(f'• Дедлайн регистрации: {deadline}')
+except Exception as e:
+    print('• Ошибка чтения данных:', e)
+" 2>/dev/null
+    elif [ -f "data/database.json" ]; then
+        echo ""
+        echo -e "${YELLOW}База данных (JSON):${NC}"
         python3 -c "
 import json
 try:
@@ -141,25 +165,48 @@ cmd_logs() {
 
 cmd_backup() {
     mkdir -p "$SCRIPT_DIR/backups"
-    if [ ! -f "$SCRIPT_DIR/data/database.json" ]; then
-        echo -e "${YELLOW}⚠️ Файл базы данных ($SCRIPT_DIR/data/database.json) пока не создан.${NC}"
-        return
-    fi
     local ts
     ts=$(date +"%Y%m%d_%H%M%S")
-    local backup_file="$SCRIPT_DIR/backups/manual_backup_${ts}.json"
-    cp "$SCRIPT_DIR/data/database.json" "$backup_file"
-    if [ $? -eq 0 ]; then
-        echo -e "${GREEN}✅ Резервная копия успешно создана:${NC} ${backup_file}"
-    else
-        echo -e "${RED}❌ Ошибка при создании резервной копии.${NC}"
+
+    if [ -f "$SCRIPT_DIR/data/database.db" ]; then
+        local backup_file="$SCRIPT_DIR/backups/manual_backup_${ts}.db"
+        python3 -c "
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1])
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+dst.close()
+src.close()
+" "$SCRIPT_DIR/data/database.db" "$backup_file"
+        if [ $? -eq 0 ]; then
+            echo -e "${GREEN}✅ Резервная копия SQLite успешно создана:${NC} ${backup_file}"
+        else
+            echo -e "${RED}❌ Ошибка при создании резервной копии SQLite.${NC}"
+        fi
+        return
     fi
+
+    if [ -f "$SCRIPT_DIR/data/database.json" ]; then
+        local backup_file="$SCRIPT_DIR/backups/manual_backup_${ts}.json"
+        cp "$SCRIPT_DIR/data/database.json" "$backup_file"
+        if [ $? -eq 0 ]; then
+            echo -e "${GREEN}✅ Резервная копия успешно создана:${NC} ${backup_file}"
+        else
+            echo -e "${RED}❌ Ошибка при создании резервной копии.${NC}"
+        fi
+        return
+    fi
+
+    echo -e "${YELLOW}⚠️ Файл базы данных пока не создан ($SCRIPT_DIR/data/database.db).${NC}"
 }
 
 cmd_restore() {
     mkdir -p "$SCRIPT_DIR/backups"
-    local backups=("$SCRIPT_DIR/backups"/*.json)
-    if [ ! -e "${backups[0]}" ]; then
+    shopt -s nullglob
+    local backups=("$SCRIPT_DIR/backups"/*.db "$SCRIPT_DIR/backups"/*.json)
+    shopt -u nullglob
+    if [ ${#backups[@]} -eq 0 ]; then
         echo -e "${RED}❌ В папке $SCRIPT_DIR/backups/ нет сохраненных резервных копий.${NC}"
         return
     fi
@@ -182,14 +229,35 @@ cmd_restore() {
     echo -e "${YELLOW}⚠️ Выбрана копия: $selected_backup${NC}"
     read -rp "Вы уверены, что хотите восстановить эту копию? Текущие данные будут заменены (y/N): " confirm
     if [[ "$confirm" =~ ^[yYдД]$ ]]; then
-        # Делаем резервную копию текущего состояния перед откатом
-        if [ -f "$SCRIPT_DIR/data/database.json" ]; then
-            cp "$SCRIPT_DIR/data/database.json" "$SCRIPT_DIR/backups/pre_restore_backup_$(date +"%Y%m%d_%H%M%S").json"
+        local ts
+        ts=$(date +"%Y%m%d_%H%M%S")
+        if [[ "$selected_backup" == *.db ]]; then
+            $DOCKER_COMPOSE stop >/dev/null 2>&1 || true
+            if [ -f "$SCRIPT_DIR/data/database.db" ]; then
+                python3 -c "
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1])
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+dst.close()
+src.close()
+" "$SCRIPT_DIR/data/database.db" "$SCRIPT_DIR/backups/pre_restore_backup_${ts}.db" 2>/dev/null || true
+            fi
+            rm -f "$SCRIPT_DIR/data/database.db-wal" "$SCRIPT_DIR/data/database.db-shm"
+            cp "$selected_backup" "$SCRIPT_DIR/data/database.db"
+            echo -e "${GREEN}✅ База данных SQLite восстановлена из $selected_backup!${NC}"
+            echo -e "${YELLOW}Запускаем бота для применения изменений...${NC}"
+            cmd_start
+        else
+            if [ -f "$SCRIPT_DIR/data/database.json" ]; then
+                cp "$SCRIPT_DIR/data/database.json" "$SCRIPT_DIR/backups/pre_restore_backup_${ts}.json"
+            fi
+            cp "$selected_backup" "$SCRIPT_DIR/data/database.json"
+            echo -e "${GREEN}✅ База данных восстановлена из $selected_backup!${NC}"
+            echo -e "${YELLOW}Перезапускаем бота для применения изменений...${NC}"
+            cmd_restart
         fi
-        cp "$selected_backup" "$SCRIPT_DIR/data/database.json"
-        echo -e "${GREEN}✅ База данных восстановлена из $selected_backup!${NC}"
-        echo -e "${YELLOW}Перезапускаем бота для применения изменений...${NC}"
-        cmd_restart
     else
         echo -e "${YELLOW}Восстановление отменено.${NC}"
     fi

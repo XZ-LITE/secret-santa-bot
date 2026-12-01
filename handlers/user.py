@@ -43,6 +43,17 @@ from services.notifications import notify_admins_registration_complete
 
 user_router = Router(name="user")
 
+
+async def _release_pending_registration_key(state: FSMContext) -> None:
+    """Освобождает зарезервированный ключ, если пользователь прервал незавершённую регистрацию"""
+    current_state = await state.get_state()
+    if current_state and current_state.startswith("Registration:"):
+        data = await state.get_data()
+        key = data.get("key")
+        if isinstance(key, int):
+            await db.release_reserved_key(key)
+
+
 @user_router.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     """Начало работы с ботом"""
@@ -57,6 +68,7 @@ async def cmd_start(message: Message, state: FSMContext):
         )
         return
     
+    await _release_pending_registration_key(state)
     await state.clear()
     
     is_registered = await db.is_user_registered(message.from_user.id)
@@ -432,6 +444,7 @@ async def back_to_display_name_input(callback: CallbackQuery, state: FSMContext)
 @user_router.callback_query(Registration.choosing_gender, F.data == "back_to_main")
 async def back_from_gender(callback: CallbackQuery, state: FSMContext):
     """Вернуться в главное меню из выбора пола"""
+    await _release_pending_registration_key(state)
     await state.clear()
     total_participants = await db.get_total_participants()
     await callback.message.edit_text(
@@ -501,6 +514,7 @@ async def _complete_registration(
     
     is_open, status_msg = is_registration_open(await db.get_registration_deadline())
     if not is_open:
+        await _release_pending_registration_key(state)
         await state.clear()
         await message_target.answer(
             f"{status_msg}\n\nРегистрация закрыта, вы не можете зарегистрироваться.",
@@ -519,6 +533,7 @@ async def _complete_registration(
         display_name=display_name
     )
     if not added:
+        await _release_pending_registration_key(state)
         await state.clear()
         reasons = {
             "already_registered": f"{E_CHECK} Вы уже зарегистрированы!",
@@ -857,6 +872,7 @@ async def process_new_gender(callback: CallbackQuery, state: FSMContext):
 @user_router.callback_query(F.data == "back_to_main")
 async def back_to_main_menu(callback: CallbackQuery, state: FSMContext):
     """Вернуться в главное меню"""
+    await _release_pending_registration_key(state)
     await state.clear()
     
     is_registered = await db.is_user_registered(callback.from_user.id)
@@ -1016,7 +1032,10 @@ async def process_santa_question(message: Message, state: FSMContext, bot: Bot):
         )
         
         sender_data = await db.get_user(message.from_user.id)
-        sender_name = html.escape(sender_data.get('display_name') or message.from_user.first_name, quote=False) if sender_data else message.from_user.first_name
+        sender_name = html.escape(
+            (sender_data.get('display_name') if sender_data else None) or message.from_user.first_name or "Участник",
+            quote=False
+        )
         receiver_data = await db.get_user(receiver_id)
         receiver_name = html.escape(receiver_data.get('display_name') or f"ID {receiver_id}", quote=False) if receiver_data else f"ID {receiver_id}"
         receiver_key = receiver_data.get('key', '---') if receiver_data else '---'
@@ -1211,7 +1230,10 @@ async def process_receiver_reply(message: Message, state: FSMContext, bot: Bot):
         )
         
         sender_data = await db.get_user(message.from_user.id)
-        sender_name = html.escape(sender_data.get('display_name') or message.from_user.first_name, quote=False) if sender_data else message.from_user.first_name
+        sender_name = html.escape(
+            (sender_data.get('display_name') if sender_data else None) or message.from_user.first_name or "Участник",
+            quote=False
+        )
         sender_key = sender_data.get('key', '---') if sender_data else '---'
         santa_data = await db.get_user(santa_id)
         santa_name = html.escape(santa_data.get('display_name') or f"ID {santa_id}", quote=False) if santa_data else f"ID {santa_id}"

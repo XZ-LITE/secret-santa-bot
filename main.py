@@ -44,6 +44,7 @@ async def main():
     except Exception as e:
         logging.warning("Не удалось зарегистрировать команды бота: %s", e)
 
+    await db.init()
     total_participants = await db.get_total_participants()
     allowed_users = await db.get_allowed_users()
     deadline = await db.get_registration_deadline()

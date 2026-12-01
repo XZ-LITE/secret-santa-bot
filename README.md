@@ -24,7 +24,7 @@
 
 ```text
 secret_santa_bot/
-├── data/                  # Хранилище базы данных JSON (в .gitignore)
+├── data/                  # Хранилище базы данных SQLite (в .gitignore)
 ├── backups/               # Резервные копии и экспорты Excel (в .gitignore)
 ├── handlers/              # Обработчики сообщений и кнопок
 │   ├── __init__.py
@@ -37,7 +37,7 @@ secret_santa_bot/
 │   ├── __init__.py
 │   └── notifications.py   # Рассылки и планировщик напоминаний
 ├── config.py              # Загрузка и валидация конфигурации
-├── database.py            # Работа с JSON-хранилищем и блокировки
+├── database.py            # Работа с SQLite (aiosqlite) и миграция из JSON
 ├── keyboards.py           # Генераторы Inline-клавиатур
 ├── states.py              # Состояния FSM (aiogram)
 ├── utils.py               # Вспомогательные функции и безопасная отправка

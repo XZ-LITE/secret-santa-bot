@@ -59,6 +59,8 @@ from custom_emojis import (
 from services.notifications import notify_all_participants
 
 admin_router = Router(name="admin")
+admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
+admin_router.message.filter((F.text == "/admin") | F.from_user.id.in_(ADMIN_IDS))
 
 @admin_router.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
@@ -1820,7 +1822,7 @@ async def admin_approve_note(callback: CallbackQuery, bot: Bot):
     escaped_text = html.escape(text_content, quote=False)
     
     admin_uname = callback.from_user.username
-    admin_signature = f"@{admin_uname}" if admin_uname else callback.from_user.first_name
+    admin_signature = f"@{admin_uname}" if admin_uname else html.escape(callback.from_user.first_name or "Админ", quote=False)
     
     if note_type == "question":
         receiver_text = (
@@ -1914,7 +1916,7 @@ async def admin_reject_note(callback: CallbackQuery, bot: Bot):
     
     sender_id = note["sender_id"]
     admin_uname = callback.from_user.username
-    admin_signature = f"@{admin_uname}" if admin_uname else callback.from_user.first_name
+    admin_signature = f"@{admin_uname}" if admin_uname else html.escape(callback.from_user.first_name or "Админ", quote=False)
     
     await send_message_safe(
         bot, sender_id,
