@@ -35,7 +35,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
-echo -e "${BLUE}▶ [1/5] Проверка и установка системных зависимостей...${NC}"
+echo -e "${CYAN}${BOLD}▶ [1/5] Проверка и установка системных зависимостей...${NC}"
 if command -v apt-get >/dev/null 2>&1; then
     echo -e "  ${CYAN}• Обновляем список пакетов (apt-get update)...${NC}"
     $SUDO apt-get update -qq || true
@@ -44,7 +44,8 @@ if command -v apt-get >/dev/null 2>&1; then
 fi
 
 # Проверка и установка Docker
-echo -e "${BLUE}▶ [2/5] Проверка окружения Docker...${NC}"
+echo ""
+echo -e "${CYAN}${BOLD}▶ [2/5] Проверка окружения Docker...${NC}"
 if ! command -v docker >/dev/null 2>&1; then
     echo -e "${YELLOW}Docker не найден. Устанавливаем официальный Docker...${NC}"
     echo -e "  ${CYAN}• Скачиваем официальный скрипт установки с get.docker.com...${NC}"
@@ -181,7 +182,7 @@ echo -e "${GREEN}✓ Файл .env успешно сохранен!${NC}"
 
 # Настройка скрипта управления и глобальной команды santa
 echo ""
-echo -e "${BLUE}▶ [4/5] Настройка панели управления...${NC}"
+echo -e "${CYAN}${BOLD}▶ [4/5] Настройка панели управления...${NC}"
 chmod +x manage.sh
 
 # Создаем глобальную команду santa в /usr/local/bin
@@ -194,7 +195,7 @@ echo -e "${GREEN}✓ Глобальная команда ${BOLD}santa${NC}${GREE
 
 # Сборка и запуск контейнера
 echo ""
-echo -e "${BLUE}▶ [5/5] Сборка и запуск бота в Docker...${NC}"
+echo -e "${CYAN}${BOLD}▶ [5/5] Сборка и запуск бота в Docker...${NC}"
 echo -e "  ${CYAN}• Останавливаем старый контейнер (если был запущен)...${NC}"
 $DOCKER_COMPOSE down >/dev/null 2>&1 || true
 echo -e "  ${CYAN}• Собираем образ и запускаем контейнер:${NC}"
