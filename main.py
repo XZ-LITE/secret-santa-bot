@@ -3,11 +3,11 @@ import logging
 import sys
 from aiogram import Bot, Dispatcher
 
-from config import BOT_TOKEN, ADMIN_IDS, GIFT_BUDGET
+from config import BOT_TOKEN, ADMIN_IDS, GIFT_BUDGET, AUTO_BACKUP_ENABLED, AUTO_BACKUP_KEEP
 from database import db
 from middlewares.access import AccessMiddleware
 from handlers import user_router, admin_router
-from services.notifications import start_reminder_scheduler
+from services.notifications import start_reminder_scheduler, start_auto_backup_scheduler
 
 async def main():
     if not BOT_TOKEN:
@@ -60,13 +60,19 @@ async def main():
     print(f"Регистрация открыта до: {deadline.strftime('%d.%m.%Y %H:%M')}")
     print("=" * 50)
 
-    # Запускаем фоновый планировщик напоминаний
+    # Запускаем фоновые планировщики напоминаний и автобэкапов
     scheduler_task = asyncio.create_task(start_reminder_scheduler(bot, db))
+    backup_task = (
+        asyncio.create_task(start_auto_backup_scheduler(db, keep=AUTO_BACKUP_KEEP))
+        if AUTO_BACKUP_ENABLED else None
+    )
 
     try:
         await dp.start_polling(bot)
     finally:
         scheduler_task.cancel()
+        if backup_task is not None:
+            backup_task.cancel()
         await bot.session.close()
         logging.info("Бот успешно остановлен.")
 

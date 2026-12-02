@@ -162,6 +162,12 @@ class Database:
                         key TEXT PRIMARY KEY,
                         value INTEGER NOT NULL DEFAULT 0
                     );
+
+                    CREATE TABLE IF NOT EXISTS pair_exclusions (
+                        giver_id INTEGER NOT NULL,
+                        receiver_id INTEGER NOT NULL,
+                        PRIMARY KEY (giver_id, receiver_id)
+                    );
                     """
                 )
 
@@ -481,6 +487,7 @@ class Database:
             await conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
             await conn.execute("DELETE FROM reminders_sent WHERE user_id = ?", (uid,))
             await conn.execute("DELETE FROM access_requests WHERE user_id = ?", (uid,))
+            await conn.execute("DELETE FROM pair_exclusions WHERE giver_id = ? OR receiver_id = ?", (uid, uid))
             await conn.commit()
             return True
 
@@ -812,11 +819,74 @@ class Database:
         rows = await cur.fetchall()
         return {int(r["user_id"]): self._row_to_user_dict(r) for r in rows}
 
+    async def _fetch_exclusions_set(self, conn: aiosqlite.Connection) -> set[Tuple[int, int]]:
+        cur = await conn.execute("SELECT giver_id, receiver_id FROM pair_exclusions")
+        rows = await cur.fetchall()
+        return {(int(r["giver_id"]), int(r["receiver_id"])) for r in rows}
+
+    @serialize_mutations
+    async def add_pair_exclusion(self, giver_id: int, receiver_id: int, mutual: bool = True) -> bool:
+        """Добавляет запрет на пару даритель -> получатель (опционально взаимный)"""
+        gid = int(giver_id)
+        rid = int(receiver_id)
+        if gid == rid:
+            return False
+        async with self._get_conn() as conn:
+            cur1 = await conn.execute(
+                "INSERT OR IGNORE INTO pair_exclusions (giver_id, receiver_id) VALUES (?, ?)",
+                (gid, rid),
+            )
+            added = cur1.rowcount > 0
+            if mutual:
+                cur2 = await conn.execute(
+                    "INSERT OR IGNORE INTO pair_exclusions (giver_id, receiver_id) VALUES (?, ?)",
+                    (rid, gid),
+                )
+                added = added or (cur2.rowcount > 0)
+            await conn.commit()
+            return added
+
+    @serialize_mutations
+    async def remove_pair_exclusion(self, giver_id: int, receiver_id: int, mutual: bool = False) -> bool:
+        """Удаляет запрет на пару даритель -> получатель"""
+        gid = int(giver_id)
+        rid = int(receiver_id)
+        async with self._get_conn() as conn:
+            cur = await conn.execute(
+                "DELETE FROM pair_exclusions WHERE giver_id = ? AND receiver_id = ?",
+                (gid, rid),
+            )
+            removed = cur.rowcount > 0
+            if mutual:
+                cur2 = await conn.execute(
+                    "DELETE FROM pair_exclusions WHERE giver_id = ? AND receiver_id = ?",
+                    (rid, gid),
+                )
+                removed = removed or (cur2.rowcount > 0)
+            await conn.commit()
+            return removed
+
+    async def get_pair_exclusions(self) -> List[Tuple[int, int]]:
+        """Возвращает список всех исключений пар (giver_id, receiver_id)"""
+        async with self._get_conn() as conn:
+            cur = await conn.execute("SELECT giver_id, receiver_id FROM pair_exclusions ORDER BY rowid ASC")
+            rows = await cur.fetchall()
+            return [(int(r["giver_id"]), int(r["receiver_id"])) for r in rows]
+
+    @serialize_mutations
+    async def clear_pair_exclusions(self) -> int:
+        """Очищает все исключения пар и возвращает количество удалённых записей"""
+        async with self._get_conn() as conn:
+            cur = await conn.execute("DELETE FROM pair_exclusions")
+            await conn.commit()
+            return cur.rowcount
+
     @serialize_mutations
     async def make_distribution(self) -> bool:
         """Создает автоматическое распределение Тайного Санты для оставшихся участников"""
         async with self._get_conn() as conn:
             users_map = await self._fetch_users_map(conn)
+            exclusions = await self._fetch_exclusions_set(conn)
             participants = list(users_map.keys())
 
             remaining_givers = [
@@ -843,7 +913,11 @@ class Database:
                 candidates = remaining_receivers.copy()
                 random.shuffle(candidates)
                 for receiver_id in candidates:
-                    if receiver_id == giver_id or receiver_id in seen_receivers:
+                    if (
+                        receiver_id == giver_id
+                        or receiver_id in seen_receivers
+                        or (giver_id, receiver_id) in exclusions
+                    ):
                         continue
                     seen_receivers.add(receiver_id)
                     previous_giver = receiver_to_giver.get(receiver_id)
@@ -1080,17 +1154,37 @@ class Database:
             row = await cur.fetchone()
             return datetime.datetime.fromisoformat(row["sent_at"]) if row else None
 
-    async def create_backup(self) -> str:
+    async def create_backup(self, prefix: str = "backup") -> str:
         """Создает консистентную резервную копию SQLite базы данных"""
         self._ensure_backup_dir()
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = os.path.join(BACKUP_DIR, f"backup_{timestamp}.db")
+        backup_path = os.path.join(BACKUP_DIR, f"{prefix}_{timestamp}.db")
 
         async with self._get_conn() as src_conn:
             async with aiosqlite.connect(backup_path) as dst_conn:
                 await src_conn.backup(dst_conn)
 
         return backup_path
+
+    def rotate_auto_backups(self, keep: int = 7) -> int:
+        """Удаляет старые автоматические бэкапы (auto_backup_*.db), оставляя последние keep штук"""
+        self._ensure_backup_dir()
+        keep = max(1, int(keep))
+        files = sorted(
+            [
+                f for f in os.listdir(BACKUP_DIR)
+                if f.startswith("auto_backup_") and f.endswith(".db")
+            ],
+            reverse=True,
+        )
+        removed = 0
+        for old_file in files[keep:]:
+            try:
+                os.remove(os.path.join(BACKUP_DIR, old_file))
+                removed += 1
+            except OSError as e:
+                logging.warning("Не удалось удалить старый автобэкап %s: %s", old_file, e)
+        return removed
 
     @staticmethod
     def _write_excel_sync(excel_path: str, headers: List[str], rows: List[List]) -> None:

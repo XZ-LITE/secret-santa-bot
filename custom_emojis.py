@@ -71,6 +71,10 @@ EMOJI_DATA: Dict[str, Tuple[str, str]] = {
     "telegram": ("✈️", "6028346797368283073"),
     "tag": ("🏷", "5886285355279193209"),
     "bot": ("🤖", "6030400221232501136"),
+    "ban": ("🚫", "5938215362473496448"),
+    "link_broken": ("🔗", "6030864215139422409"),
+    "user_ban": ("👤", "5893192487324880883"),
+    "schedule": ("📅", "5891100675042974129"),
 }
 
 # Динамический реестр всех 400 иконок из id.txt:
@@ -275,3 +279,7 @@ E_STAR = emoji_tag("star")
 E_TELEGRAM = emoji_tag("telegram")
 E_TAG = emoji_tag("tag")
 E_BOT = emoji_tag("bot")
+E_BAN = emoji_tag("ban")
+E_LINK_BROKEN = emoji_tag("link_broken")
+E_USER_BAN = emoji_tag("user_ban")
+E_SCHEDULE = emoji_tag("schedule")

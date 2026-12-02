@@ -284,3 +284,59 @@ async def test_migration_handles_missing_or_duplicate_keys_and_cleanup(tmp_path,
     assert await db.get_last_reminder(1) is None
     assert await db.get_access_request(1) is None
 
+
+@pytest.mark.asyncio
+async def test_pair_exclusions_in_distribution_and_cleanup(temp_db):
+    await temp_db.set_total_participants(4)
+    for uid in (1, 2, 3, 4):
+        key = await temp_db.generate_unique_key()
+        ok, _ = await temp_db.add_user(uid, f"u{uid}", "male", "Gift", "", key, f"U{uid}")
+        assert ok is True
+
+    # Запрещаем 1 <-> 2 и 3 <-> 4 (остаются только перекрёстные варианты)
+    assert await temp_db.add_pair_exclusion(1, 2, mutual=True) is True
+    assert await temp_db.add_pair_exclusion(3, 4, mutual=True) is True
+    assert len(await temp_db.get_pair_exclusions()) == 4
+
+    assert await temp_db.make_distribution() is True
+    users = await temp_db.get_all_users()
+    assert users["1"]["gift_to_user_id"] in (3, 4)
+    assert users["2"]["gift_to_user_id"] in (3, 4)
+    assert users["3"]["gift_to_user_id"] in (1, 2)
+    assert users["4"]["gift_to_user_id"] in (1, 2)
+
+    # При сбросе распределения исключения сохраняются
+    assert await temp_db.reset_distribution() is True
+    assert len(await temp_db.get_pair_exclusions()) == 4
+
+    # Если запретить 1 дарить всем остальным (3 и 4 тоже), распределение невозможно
+    await temp_db.add_pair_exclusion(1, 3, mutual=False)
+    await temp_db.add_pair_exclusion(1, 4, mutual=False)
+    assert await temp_db.make_distribution() is False
+
+    # Удаление конкретного и очистка всех
+    assert await temp_db.remove_pair_exclusion(1, 3, mutual=False) is True
+    assert await temp_db.clear_pair_exclusions() > 0
+    assert await temp_db.get_pair_exclusions() == []
+
+
+@pytest.mark.asyncio
+async def test_auto_backup_rotation(temp_db, tmp_path):
+    backup_dir = tmp_path / "backups"
+    # Создаём несколько фиктивных автобэкапов
+    for i in range(1, 6):
+        (backup_dir / f"auto_backup_20261201_00000{i}.db").write_bytes(b"old")
+    # Ручной бэкап не должен удаляться ротацией автобэкапов
+    manual_file = backup_dir / "backup_20261201_000000.db"
+    manual_file.write_bytes(b"manual")
+
+    auto_path = await temp_db.create_backup(prefix="auto_backup")
+    assert os.path.basename(auto_path).startswith("auto_backup_")
+
+    removed = temp_db.rotate_auto_backups(keep=3)
+    assert removed == 3
+    remaining_auto = [f for f in os.listdir(backup_dir) if f.startswith("auto_backup_")]
+    assert len(remaining_auto) == 3
+    assert manual_file.exists()
+
+

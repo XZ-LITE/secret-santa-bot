@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import ADMIN_IDS
 from custom_emojis import emoji_id
@@ -62,9 +62,36 @@ def get_admin_distribution_keyboard(is_distributed: bool = False, is_revealed: b
             keyboard.button(text="Раскрыть тайну Санты (Финал)", callback_data="admin_reveal_confirm", icon_custom_emoji_id=emoji_id("party"))
         else:
             keyboard.button(text="Тайна Санты раскрыта", callback_data="admin_noop", icon_custom_emoji_id=emoji_id("check"))
+    keyboard.button(text="Исключения пар", callback_data="admin_exclusions_menu", icon_custom_emoji_id=emoji_id("ban"))
     keyboard.button(text="Статус распределения", callback_data="admin_distribution_status", icon_custom_emoji_id=emoji_id("stats"))
     keyboard.button(text="Сбросить распределение", callback_data="admin_reset_distribution", icon_custom_emoji_id=emoji_id("repeat"))
     keyboard.button(text="Назад в админ-панель", callback_data="admin_panel", icon_custom_emoji_id=emoji_id("back"))
+    keyboard.adjust(1)
+    return keyboard.as_markup()
+
+def get_admin_exclusions_keyboard(exclusions: List[Tuple[int, int]], users_map: Dict[str, Dict]):
+    """Клавиатура управления исключениями пар (кто кому не может дарить)"""
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="Добавить исключение", callback_data="admin_excl_add", icon_custom_emoji_id=emoji_id("add_user"))
+
+    for gid, rid in exclusions:
+        g_data = users_map.get(str(gid), {})
+        r_data = users_map.get(str(rid), {})
+        g_name = g_data.get("display_name") or g_data.get("username") or f"ID {gid}"
+        r_name = r_data.get("display_name") or r_data.get("username") or f"ID {rid}"
+        label = f"{g_name} ↛ {r_name}"
+        if len(label) > 40:
+            label = label[:37] + "..."
+        keyboard.button(
+            text=label,
+            callback_data=f"admin_excl_del_{gid}_{rid}",
+            icon_custom_emoji_id=emoji_id("link_broken"),
+        )
+
+    if exclusions:
+        keyboard.button(text="Очистить все исключения", callback_data="admin_excl_clear", icon_custom_emoji_id=emoji_id("erase"))
+
+    keyboard.button(text="Назад в распределение", callback_data="admin_distribution_menu", icon_custom_emoji_id=emoji_id("back"))
     keyboard.adjust(1)
     return keyboard.as_markup()
 

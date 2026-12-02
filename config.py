@@ -33,3 +33,9 @@ try:
     GIFT_BUDGET: int = int(os.getenv("GIFT_BUDGET", "1000").strip())
 except (ValueError, TypeError):
     GIFT_BUDGET = 1000
+
+AUTO_BACKUP_ENABLED: bool = os.getenv("AUTO_BACKUP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+try:
+    AUTO_BACKUP_KEEP: int = max(1, int(os.getenv("AUTO_BACKUP_KEEP", "7").strip()))
+except (ValueError, TypeError):
+    AUTO_BACKUP_KEEP = 7

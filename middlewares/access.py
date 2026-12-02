@@ -33,7 +33,8 @@ class AccessMiddleware(BaseMiddleware):
             is_admin_callback = bool(callback_data) and (
                 callback_data.startswith((
                     "admin_", "giver_", "receiver_", "select_", "reset_",
-                    "approve_user_", "reject_user_", "mod_appr_", "mod_rejl_", "broadcast_"
+                    "approve_user_", "reject_user_", "mod_appr_", "mod_rejl_",
+                    "broadcast_", "excl_"
                 ))
                 or callback_data in {"continue_with_selected", "confirm_mixed_distribution"}
             )

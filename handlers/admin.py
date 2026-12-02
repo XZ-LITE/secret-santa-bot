@@ -22,11 +22,13 @@ from states import (
     AdminEditDisplayName,
     AdminManualDistribution,
     AdminNotifySelected,
-    AdminDirectMessage
+    AdminDirectMessage,
+    AdminPairExclusions
 )
 from keyboards import (
     get_admin_keyboard,
     get_admin_distribution_keyboard,
+    get_admin_exclusions_keyboard,
     get_admin_broadcasts_keyboard,
     get_admin_manage_users_keyboard,
     get_admin_settings_keyboard,
@@ -54,7 +56,7 @@ from custom_emojis import (
     E_EDIT, E_LINK, E_SPARKLES, E_STATS, E_WARNING,
     E_BELL, E_MESSAGE, E_INFO, E_FILE, E_ARCHIVE, E_TARGET,
     E_CROWN, E_DICE, E_PUZZLE, E_MEGAPHONE, E_BROADCAST, E_SETTINGS,
-    E_ADD_USER, E_SEARCH, E_LOCK, emoji_id, render_text_with_custom_emojis
+    E_ADD_USER, E_SEARCH, E_LOCK, E_BAN, E_LINK_BROKEN, emoji_id, render_text_with_custom_emojis
 )
 from services.notifications import notify_all_participants
 
@@ -1216,7 +1218,8 @@ async def admin_distribute(callback: CallbackQuery, bot: Bot):
         await notify_all_participants(bot, db)
     else:
         await callback.message.edit_text(
-            f"{E_WARNING} <b>Автоматическое распределение не выполнено.</b> Проверьте количество участников.",
+            f"{E_WARNING} <b>Автоматическое распределение не выполнено.</b> "
+            f"Проверьте количество участников и список исключений пар (возможно, запреты не позволяют составить полный круг).",
             reply_markup=keyboard.as_markup(),
             parse_mode="HTML"
         )
@@ -1275,13 +1278,20 @@ async def admin_manual_distribute_select_giver(callback: CallbackQuery, state: F
     state_data = await state.get_data()
     users = state_data.get("users", {})
     
+    exclusions = set(await db.get_pair_exclusions())
     available_receivers = {}
     for uid, udata in users.items():
         if uid == giver_id_str:
             continue
         is_receiving = any(other.get('gift_to_user_id') == int(uid) for other in users.values())
         if not is_receiving:
-            available_receivers[uid] = udata
+            if (giver_id, int(uid)) in exclusions:
+                udata_copy = dict(udata)
+                base_name = udata.get("display_name") or udata.get("username") or f"ID {uid}"
+                udata_copy["display_name"] = f"{base_name} [исключение]"
+                available_receivers[uid] = udata_copy
+            else:
+                available_receivers[uid] = udata
     
     giver_data = users.get(giver_id_str, {})
     giver_name = html.escape(giver_data.get("display_name") or giver_data.get("username") or f"ID {giver_id}", quote=False)
@@ -1404,6 +1414,158 @@ async def admin_reset_distribution(callback: CallbackQuery):
     else:
         await callback.message.edit_text(f"{E_CROSS} Не удалось сбросить распределение", reply_markup=keyboard.as_markup(), parse_mode="HTML")
     await callback.answer()
+
+
+# -------------------------------------------------------------
+# Исключения пар при жеребьёвке
+# -------------------------------------------------------------
+
+async def _render_exclusions_menu(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    exclusions = await db.get_pair_exclusions()
+    users_map = await db.get_all_users()
+    text = (
+        f"{E_BAN} <b>Исключения пар при жеребьёвке</b>\n\n"
+        f"Здесь можно задать, кто кому <b>не может</b> дарить подарок "
+        f"(например, пары, родственники или коллеги).\n\n"
+        f"• Активных запретов: <b>{len(exclusions)}</b>\n"
+    )
+    if exclusions:
+        text += f"\n<i>Нажмите на пару ниже, чтобы удалить запрет:</i>"
+    else:
+        text += f"\n<i>Список исключений пока пуст.</i>"
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=get_admin_exclusions_keyboard(exclusions, users_map),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin_exclusions_menu")
+async def admin_exclusions_menu(callback: CallbackQuery, state: FSMContext):
+    """Меню управления исключениями пар"""
+    await _render_exclusions_menu(callback, state)
+
+
+@admin_router.callback_query(F.data == "admin_excl_add")
+async def admin_excl_add(callback: CallbackQuery, state: FSMContext):
+    """Выбор первого участника для добавления исключения"""
+    users = await db.get_all_users()
+    if len(users) < 2:
+        await callback.answer("Нужно минимум 2 зарегистрированных участника", show_alert=True)
+        return
+    await state.set_state(AdminPairExclusions.selecting_first)
+    await callback.message.edit_text(
+        f"{E_BAN} <b>Новое исключение пары (шаг 1/3)</b>\n\n"
+        f"Выберите первого участника (дарителя):",
+        reply_markup=get_users_keyboard(users, "excl_u1_", "admin_exclusions_menu"),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(AdminPairExclusions.selecting_first, F.data.startswith("excl_u1_"))
+async def admin_excl_select_first(callback: CallbackQuery, state: FSMContext):
+    """Выбор второго участника для исключения"""
+    u1_str = callback.data.replace("excl_u1_", "")
+    u1 = int(u1_str)
+    users = await db.get_all_users()
+    other_users = {uid: udata for uid, udata in users.items() if uid != u1_str}
+    if not other_users:
+        await callback.answer("Нет других участников", show_alert=True)
+        return
+
+    u1_data = users.get(u1_str, {})
+    u1_name = html.escape(u1_data.get("display_name") or u1_data.get("username") or f"ID {u1}", quote=False)
+    await state.update_data(excl_u1=u1)
+    await state.set_state(AdminPairExclusions.selecting_second)
+    await callback.message.edit_text(
+        f"{E_BAN} <b>Новое исключение пары (шаг 2/3)</b>\n\n"
+        f"• Первый участник: <b>{u1_name}</b>\n\n"
+        f"Выберите второго участника:",
+        reply_markup=get_users_keyboard(other_users, "excl_u2_", "admin_exclusions_menu"),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(AdminPairExclusions.selecting_second, F.data.startswith("excl_u2_"))
+async def admin_excl_select_second(callback: CallbackQuery, state: FSMContext):
+    """Выбор направления исключения (взаимное или одностороннее)"""
+    u2_str = callback.data.replace("excl_u2_", "")
+    u2 = int(u2_str)
+    data = await state.get_data()
+    u1 = data.get("excl_u1")
+    if not u1 or u1 == u2:
+        await _render_exclusions_menu(callback, state)
+        return
+
+    users = await db.get_all_users()
+    u1_data = users.get(str(u1), {})
+    u2_data = users.get(u2_str, {})
+    u1_name = html.escape(u1_data.get("display_name") or u1_data.get("username") or f"ID {u1}", quote=False)
+    u2_name = html.escape(u2_data.get("display_name") or u2_data.get("username") or f"ID {u2}", quote=False)
+
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(
+        text="Взаимно (оба не дарят друг другу)",
+        callback_data=f"excl_save_mutual_{u1}_{u2}",
+        icon_custom_emoji_id=emoji_id("ban"),
+    )
+    keyboard.button(
+        text="Только первый не дарит второму",
+        callback_data=f"excl_save_single_{u1}_{u2}",
+        icon_custom_emoji_id=emoji_id("link_broken"),
+    )
+    keyboard.button(
+        text="Отмена",
+        callback_data="admin_exclusions_menu",
+        icon_custom_emoji_id=emoji_id("cross"),
+    )
+    keyboard.adjust(1)
+
+    await state.set_state(AdminPairExclusions.choosing_direction)
+    await callback.message.edit_text(
+        f"{E_BAN} <b>Новое исключение пары (шаг 3/3)</b>\n\n"
+        f"• Участник 1: <b>{u1_name}</b>\n"
+        f"• Участник 2: <b>{u2_name}</b>\n\n"
+        f"Выберите тип ограничения:",
+        reply_markup=keyboard.as_markup(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(AdminPairExclusions.choosing_direction, F.data.startswith("excl_save_"))
+async def admin_excl_save(callback: CallbackQuery, state: FSMContext):
+    """Сохранение исключения пары"""
+    parts = callback.data.split("_")
+    # excl_save_<mutual|single>_<u1>_<u2>
+    if len(parts) != 5:
+        await _render_exclusions_menu(callback, state)
+        return
+    mode, u1_str, u2_str = parts[2], parts[3], parts[4]
+    mutual = (mode == "mutual")
+    await db.add_pair_exclusion(int(u1_str), int(u2_str), mutual=mutual)
+    await _render_exclusions_menu(callback, state)
+
+
+@admin_router.callback_query(F.data.startswith("admin_excl_del_"))
+async def admin_excl_delete(callback: CallbackQuery, state: FSMContext):
+    """Удаление конкретного исключения пары"""
+    parts = callback.data.replace("admin_excl_del_", "").split("_")
+    if len(parts) == 2:
+        await db.remove_pair_exclusion(int(parts[0]), int(parts[1]), mutual=False)
+    await _render_exclusions_menu(callback, state)
+
+
+@admin_router.callback_query(F.data == "admin_excl_clear")
+async def admin_excl_clear(callback: CallbackQuery, state: FSMContext):
+    """Очистка всех исключений пар"""
+    await db.clear_pair_exclusions()
+    await _render_exclusions_menu(callback, state)
 
 async def prepare_and_show_broadcast_preview(
     message: Message,

@@ -2,9 +2,10 @@ import datetime
 import asyncio
 import logging
 import html
+import os
 from aiogram import Bot
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from config import ADMIN_IDS, GIFT_BUDGET
+from config import ADMIN_IDS, GIFT_BUDGET, BACKUP_DIR
 from utils import (
     format_wish_links, format_recipient_info_for_santa, send_message_safe,
     build_registration_reminder
@@ -67,6 +68,46 @@ async def start_reminder_scheduler(bot: Bot, db: Database):
             logging.error("Ошибка в планировщике напоминаний: %s", e)
         
         await asyncio.sleep(6 * 3600)
+
+
+def _seconds_until_next_auto_backup(interval_seconds: int) -> float:
+    """Вычисляет задержку до следующего автобэкапа по возрасту самого свежего auto_backup_*.db"""
+    if not os.path.isdir(BACKUP_DIR):
+        return 0.0
+    backups = sorted(
+        f for f in os.listdir(BACKUP_DIR)
+        if f.startswith("auto_backup_") and f.endswith(".db")
+    )
+    if not backups:
+        return 0.0
+    latest_path = os.path.join(BACKUP_DIR, backups[-1])
+    try:
+        age = datetime.datetime.now().timestamp() - os.path.getmtime(latest_path)
+        return max(0.0, float(interval_seconds) - age)
+    except OSError:
+        return 0.0
+
+
+async def start_auto_backup_scheduler(
+    db: Database,
+    interval_seconds: int = 86400,
+    keep: int = 7,
+) -> None:
+    """Запускает фоновый планировщик суточного автобэкапа SQLite с ротацией"""
+    while True:
+        wait_seconds = _seconds_until_next_auto_backup(interval_seconds)
+        if wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
+        try:
+            backup_path = await db.create_backup(prefix="auto_backup")
+            removed = db.rotate_auto_backups(keep=keep)
+            logging.info("Автобэкап создан: %s (удалено старых: %s)", backup_path, removed)
+        except Exception as e:
+            logging.error("Ошибка при создании автобэкапа: %s", e)
+            await asyncio.sleep(300)
+            continue
+
+        await asyncio.sleep(interval_seconds)
 
 async def notify_all_participants(bot: Bot, db: Database):
     """Отправляет уведомления всем участникам о том, кому они дарят"""

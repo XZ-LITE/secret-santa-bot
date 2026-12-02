@@ -67,4 +67,9 @@ class AdminDirectMessage(StatesGroup):
     entering_message = State()
     confirming = State()
 
+class AdminPairExclusions(StatesGroup):
+    selecting_first = State()
+    selecting_second = State()
+    choosing_direction = State()
+
 
