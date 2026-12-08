@@ -2,6 +2,7 @@ import asyncio
 import logging
 import sys
 from aiogram import Bot, Dispatcher
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 
 from config import BOT_TOKEN, ADMIN_IDS, GIFT_BUDGET, AUTO_BACKUP_ENABLED, AUTO_BACKUP_KEEP
 from database import db
@@ -24,7 +25,7 @@ async def main():
         logging.error("Ошибка инициализации бота: %s", e)
         sys.exit(1)
 
-    dp = Dispatcher()
+    dp = Dispatcher(events_isolation=SimpleEventIsolation())
 
     # Регистрируем мидлварь контроля доступа
     dp.update.middleware(AccessMiddleware(db))
@@ -87,5 +88,5 @@ async def main():
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         logging.info("Бот выключен.")

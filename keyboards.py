@@ -394,12 +394,12 @@ def get_distribution_confirmation_keyboard():
     keyboard.adjust(1)
     return keyboard.as_markup()
 
-def get_broadcast_preview_keyboard(cancel_callback: str = "admin_broadcasts_menu"):
+def get_broadcast_preview_keyboard(preview_id: str):
     """Клавиатура предпросмотра рассылки / личного сообщения"""
     keyboard = InlineKeyboardBuilder()
-    keyboard.button(text="Отправить сообщение", callback_data="broadcast_confirm_send", icon_custom_emoji_id=emoji_id("broadcast"))
-    keyboard.button(text="Изменить сообщение", callback_data="broadcast_edit_text", icon_custom_emoji_id=emoji_id("edit"))
-    keyboard.button(text="Отмена", callback_data=cancel_callback, icon_custom_emoji_id=emoji_id("cross"))
+    keyboard.button(text="Отправить сообщение", callback_data=f"broadcast_confirm_send_{preview_id}", icon_custom_emoji_id=emoji_id("broadcast"))
+    keyboard.button(text="Изменить сообщение", callback_data=f"broadcast_edit_text_{preview_id}", icon_custom_emoji_id=emoji_id("edit"))
+    keyboard.button(text="Отмена", callback_data=f"broadcast_cancel_{preview_id}", icon_custom_emoji_id=emoji_id("cross"))
     keyboard.adjust(1)
     return keyboard.as_markup()
 

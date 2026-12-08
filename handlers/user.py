@@ -44,16 +44,6 @@ from services.notifications import notify_admins_registration_complete
 user_router = Router(name="user")
 
 
-async def _release_pending_registration_key(state: FSMContext) -> None:
-    """Освобождает зарезервированный ключ, если пользователь прервал незавершённую регистрацию"""
-    current_state = await state.get_state()
-    if current_state and current_state.startswith("Registration:"):
-        data = await state.get_data()
-        key = data.get("key")
-        if isinstance(key, int):
-            await db.release_reserved_key(key)
-
-
 @user_router.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     """Начало работы с ботом"""
@@ -68,7 +58,6 @@ async def cmd_start(message: Message, state: FSMContext):
         )
         return
     
-    await _release_pending_registration_key(state)
     await state.clear()
     
     is_registered = await db.is_user_registered(message.from_user.id)
@@ -122,9 +111,13 @@ async def process_request_access(callback: CallbackQuery, bot: Bot):
     user_info = {
         "full_name": callback.from_user.full_name,
         "username": callback.from_user.username or "",
-        "request_date": datetime.datetime.now().isoformat()
+        "request_date": datetime.datetime.now().isoformat(),
+        "request_id": uuid.uuid4().hex[:12],
     }
-    await db.add_access_request(user_id, user_info)
+    if not await db.add_access_request(user_id, user_info):
+        await callback.answer("Заявка уже на рассмотрении или доступ уже открыт.", show_alert=True)
+        return
+    request_id = user_info["request_id"]
     
     await callback.message.edit_text(
         f"{E_HOURGLASS} Ваша заявка успешно отправлена администраторам!\n\n"
@@ -145,8 +138,8 @@ async def process_request_access(callback: CallbackQuery, bot: Bot):
     )
     
     keyboard = InlineKeyboardBuilder()
-    keyboard.button(text="Одобрить", callback_data=f"approve_user_{user_id}", icon_custom_emoji_id=emoji_id("check"))
-    keyboard.button(text="Отклонить", callback_data=f"reject_user_{user_id}", icon_custom_emoji_id=emoji_id("cross"))
+    keyboard.button(text="Одобрить", callback_data=f"approve_user_{user_id}_{request_id}", icon_custom_emoji_id=emoji_id("check"))
+    keyboard.button(text="Отклонить", callback_data=f"reject_user_{user_id}_{request_id}", icon_custom_emoji_id=emoji_id("cross"))
     keyboard.adjust(2)
     
     for admin_id in ADMIN_IDS:
@@ -205,7 +198,6 @@ def format_help_text(time_left_msg: str, total_participants: int, is_command: bo
 @user_router.message(Command("help"))
 async def cmd_help(message: Message, state: FSMContext):
     """Показать справку по команде /help"""
-    await _release_pending_registration_key(state)
     await state.clear()
     _, time_left_msg = is_registration_open(await db.get_registration_deadline())
     total_participants = await db.get_total_participants()
@@ -215,7 +207,6 @@ async def cmd_help(message: Message, state: FSMContext):
 @user_router.callback_query(F.data == "help")
 async def show_help(callback: CallbackQuery, state: FSMContext):
     """Показать справку через инлайн-кнопку"""
-    await _release_pending_registration_key(state)
     await state.clear()
     _, time_left_msg = is_registration_open(await db.get_registration_deadline())
     total_participants = await db.get_total_participants()
@@ -226,7 +217,6 @@ async def show_help(callback: CallbackQuery, state: FSMContext):
 @user_router.callback_query(F.data == "myinfo")
 async def show_myinfo(callback: CallbackQuery, state: FSMContext):
     """Показать информацию о пользователе"""
-    await _release_pending_registration_key(state)
     await state.clear()
     
     user_data = await db.get_user(callback.from_user.id)
@@ -374,12 +364,10 @@ async def start_registration(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    key = await db.generate_unique_key()
-    await state.update_data(key=key)
+    await state.clear()
     
     await callback.message.edit_text(
-        f"{E_PARTY} <b>Отлично! Вы участвуете в игре «Тайный Санта»!</b>\n"
-        f"{E_TAG} Ваш секретный ключ: <code>#{key}</code>\n\n"
+        f"{E_PARTY} <b>Регистрация в игре «Тайный Санта»</b>\n\n"
         f"{E_FILE} Теперь нужно заполнить анкету о себе.\n"
         f"Пожалуйста, выберите ваш пол:",
         reply_markup=get_gender_keyboard("back_to_main"),
@@ -434,11 +422,8 @@ async def back_to_display_name_input(callback: CallbackQuery, state: FSMContext)
         await callback.answer()
         return
     
-    data = await state.get_data()
-    key = data.get("key", "неизвестно")
     
     await callback.message.edit_text(
-        f"{E_TAG} Ваш секретный ключ: <code>#{key}</code>\n\n"
         f"{E_USER} Пожалуйста, введите ваше имя и фамилию:",
         reply_markup=get_back_keyboard("back_to_gender_choice"),
         parse_mode="HTML"
@@ -475,11 +460,9 @@ async def back_to_gender_choice(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    data = await state.get_data()
-    key = data.get("key", "неизвестно")
     
     await callback.message.edit_text(
-        f"{E_TAG} Ваш секретный ключ: <code>#{key}</code>\n\nПожалуйста, выберите ваш пол:",
+        "Пожалуйста, выберите ваш пол:",
         reply_markup=get_gender_keyboard("back_to_main"),
         parse_mode="HTML"
     )
@@ -501,7 +484,6 @@ async def _complete_registration(
     
     is_open, status_msg = is_registration_open(await db.get_registration_deadline())
     if not is_open:
-        await _release_pending_registration_key(state)
         await state.clear()
         await message_target.answer(
             f"{status_msg}\n\nРегистрация закрыта, вы не можете зарегистрироваться.",
@@ -516,17 +498,14 @@ async def _complete_registration(
         gender=data["gender"],
         wish=data["wish"],
         wish_link=links_text,
-        key=data["key"],
         display_name=display_name
     )
     if not added:
-        await _release_pending_registration_key(state)
         await state.clear()
         reasons = {
             "already_registered": f"{E_CHECK} Вы уже зарегистрированы!",
             "distribution_started": f"{E_CROSS} Распределение подарков уже проведено, регистрация новых участников закрыта.",
             "limit_reached": f"{E_CROSS} Все места в игре уже заняты, регистрация закрыта.",
-            "key_taken": f"{E_CROSS} Произошёл конфликт секретного кода. Пожалуйста, начните регистрацию заново.",
         }
         await message_target.answer(
             reasons.get(reason, f"{E_CROSS} Не удалось завершить регистрацию."),
@@ -535,6 +514,9 @@ async def _complete_registration(
         )
         return
     
+    await state.clear()
+    user_data = await db.get_user(user_id)
+    key = user_data["key"]
     count = await db.get_participants_count()
     total_participants = await db.get_total_participants()
     progress = generate_progress_bar(count, total_participants)
@@ -554,7 +536,7 @@ async def _complete_registration(
         f"{E_CHECK} <b>Регистрация успешно завершена, {display_name_safe}!</b>\n\n"
         f"{E_FILE} <b>Ваша анкета:</b>\n"
         f"• Имя: <b>{display_name_safe}</b>\n"
-        f"• Секретный код подарка: <code>#{data['key']}</code>\n"
+        f"• Секретный код подарка: <code>#{key}</code>\n"
         f"• Пол: {gender_str}\n"
         f"• Желание: «{wish_safe}»\n"
     )
@@ -569,7 +551,6 @@ async def _complete_registration(
     )
     
     await message_target.answer(response_text, reply_markup=keyboard.as_markup(), parse_mode="HTML")
-    await state.clear()
     
     if count == total_participants:
         await notify_admins_registration_complete(bot, count, total_participants)
@@ -874,7 +855,6 @@ async def process_new_gender(callback: CallbackQuery, state: FSMContext):
 @user_router.callback_query(F.data == "back_to_main")
 async def back_to_main_menu(callback: CallbackQuery, state: FSMContext):
     """Вернуться в главное меню"""
-    await _release_pending_registration_key(state)
     await state.clear()
     
     is_registered = await db.is_user_registered(callback.from_user.id)

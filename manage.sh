@@ -134,6 +134,7 @@ cmd_start() {
         echo -e "${GREEN}✅ Бот успешно запущен!${NC}"
     else
         echo -e "${RED}❌ Ошибка запуска бота.${NC}"
+        return 1
     fi
 }
 
@@ -226,42 +227,31 @@ cmd_restore() {
         return
     fi
 
-    local selected_backup="${backups[$((choice - 1))]}"
+    local selected_backup="${backups[$((10#$choice - 1))]}"
     echo -e "${YELLOW}⚠️ Выбрана копия: $selected_backup${NC}"
     read -rp "Вы уверены, что хотите восстановить эту копию? Текущие данные будут заменены (y/N): " confirm
-    if [[ "$confirm" =~ ^[yYдД]$ ]]; then
-        local ts
-        ts=$(date +"%Y%m%d_%H%M%S")
-        if [[ "$selected_backup" == *.db ]]; then
-            "${DOCKER_COMPOSE[@]}" stop >/dev/null 2>&1 || true
-            if [ -f "$SCRIPT_DIR/data/database.db" ]; then
-                python3 -c "
-import sqlite3, sys
-src = sqlite3.connect(sys.argv[1])
-dst = sqlite3.connect(sys.argv[2])
-with dst:
-    src.backup(dst)
-dst.close()
-src.close()
-" "$SCRIPT_DIR/data/database.db" "$SCRIPT_DIR/backups/pre_restore_backup_${ts}.db" 2>/dev/null || true
-            fi
-            rm -f "$SCRIPT_DIR/data/database.db-wal" "$SCRIPT_DIR/data/database.db-shm"
-            cp "$selected_backup" "$SCRIPT_DIR/data/database.db"
-            echo -e "${GREEN}✅ База данных SQLite восстановлена из $selected_backup!${NC}"
-            echo -e "${YELLOW}Запускаем бота для применения изменений...${NC}"
-            cmd_start
-        else
-            if [ -f "$SCRIPT_DIR/data/database.json" ]; then
-                cp "$SCRIPT_DIR/data/database.json" "$SCRIPT_DIR/backups/pre_restore_backup_${ts}.json"
-            fi
-            cp "$selected_backup" "$SCRIPT_DIR/data/database.json"
-            echo -e "${GREEN}✅ База данных восстановлена из $selected_backup!${NC}"
-            echo -e "${YELLOW}Перезапускаем бота для применения изменений...${NC}"
-            cmd_restart
-        fi
-    else
+    if [[ ! "$confirm" =~ ^[yYдД]$ ]]; then
         echo -e "${YELLOW}Восстановление отменено.${NC}"
+        return
     fi
+
+    local running_container container_backup
+    container_backup="/app/backups/$(basename "$selected_backup")"
+    if ! running_container=$("${DOCKER_COMPOSE[@]}" ps --status running -q) ||
+        ! "${DOCKER_COMPOSE[@]}" stop; then
+        echo -e "${RED}❌ Не удалось остановить бота. Восстановление отменено.${NC}"
+        return 1
+    fi
+    if ! "${DOCKER_COMPOSE[@]}" run --rm --no-deps secret-santa-bot python restore.py "$container_backup"; then
+        echo -e "${RED}❌ Восстановление не выполнено.${NC}"
+        if [ -n "$running_container" ]; then
+            cmd_start
+        fi
+        return 1
+    fi
+
+    echo -e "${GREEN}✅ База данных восстановлена из $selected_backup!${NC}"
+    cmd_start
 }
 
 cmd_edit_env() {

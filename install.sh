@@ -98,12 +98,13 @@ fi
 
 while true; do
     if [ -n "$CURRENT_TOKEN" ]; then
-        read -rp "1. Введите токен бота от @BotFather [текущий: $CURRENT_TOKEN]: " INPUT_TOKEN
+        read -rsp "1. Введите токен от @BotFather (Enter — сохранить текущий): " INPUT_TOKEN || exit 1
         BOT_TOKEN="${INPUT_TOKEN:-$CURRENT_TOKEN}"
     else
-        read -rp "1. Введите токен бота от @BotFather (например, 1234567890:ABC...): " BOT_TOKEN
+        read -rsp "1. Введите токен бота от @BotFather: " BOT_TOKEN || exit 1
     fi
-    BOT_TOKEN=$(echo "$BOT_TOKEN" | xargs)
+    echo
+    BOT_TOKEN="${BOT_TOKEN//[[:space:]]/}"
     if [ -n "$BOT_TOKEN" ]; then
         break
     fi

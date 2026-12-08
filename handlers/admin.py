@@ -3,6 +3,7 @@ import re
 import html
 import datetime
 import asyncio
+import uuid
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
@@ -56,11 +57,12 @@ from custom_emojis import (
     E_EDIT, E_LINK, E_SPARKLES, E_STATS, E_WARNING,
     E_BELL, E_MESSAGE, E_INFO, E_FILE, E_ARCHIVE, E_TARGET,
     E_CROWN, E_DICE, E_PUZZLE, E_MEGAPHONE, E_BROADCAST, E_SETTINGS,
-    E_ADD_USER, E_SEARCH, E_LOCK, E_BAN, E_LINK_BROKEN, emoji_id, render_text_with_custom_emojis
+    E_ADD_USER, E_SEARCH, E_LOCK, E_BAN, emoji_id, render_text_with_custom_emojis
 )
 from services.notifications import notify_all_participants
 
 admin_router = Router(name="admin")
+game_delivery_lock = asyncio.Lock()
 admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 admin_router.message.filter((F.text == "/admin") | F.from_user.id.in_(ADMIN_IDS))
 
@@ -186,6 +188,7 @@ async def admin_manage_users(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 @admin_router.callback_query(F.data == "admin_pending_requests")
+@admin_router.callback_query(F.data.regexp(r"^admin_pending_requests_[0-9]+$"))
 async def admin_pending_requests(callback: CallbackQuery):
     """Просмотр ожидающих заявок на доступ"""
     requests = await db.get_all_access_requests()
@@ -200,85 +203,61 @@ async def admin_pending_requests(callback: CallbackQuery):
     
     keyboard = InlineKeyboardBuilder()
     text = f"{E_BELL} <b>Ожидающие заявки на доступ ({len(requests)}):</b>\n\n"
-    for uid_str, req_data in requests.items():
-        name = req_data.get("full_name") or f"ID {uid_str}"
+    page_size = 8
+    last_page = (len(requests) - 1) // page_size
+    page_arg = callback.data.removeprefix("admin_pending_requests_")
+    page = min(int(page_arg), last_page) if page_arg.isdigit() else 0
+    start = page * page_size
+    for uid_str, req_data in list(requests.items())[start:start + page_size]:
+        name = (req_data.get("full_name") or f"ID {uid_str}")[:120]
         if req_data.get("username"):
             name += f" (@{req_data['username']})"
         text += f"• {html.escape(name, quote=False)} (<code>ID: {uid_str}</code>)\n"
-        keyboard.button(text=f"Одобрить {name[:12]}", callback_data=f"approve_user_{uid_str}", icon_custom_emoji_id=emoji_id("check"))
-        keyboard.button(text=f"Отклонить {name[:12]}", callback_data=f"reject_user_{uid_str}", icon_custom_emoji_id=emoji_id("cross"))
-    
-    keyboard.button(text="Назад", callback_data="admin_manage_users", icon_custom_emoji_id=emoji_id("back"))
+        request_id = req_data.get("request_id", "legacy")
+        keyboard.button(text=f"Одобрить {name[:12]}", callback_data=f"approve_user_{uid_str}_{request_id}", icon_custom_emoji_id=emoji_id("check"))
+        keyboard.button(text=f"Отклонить {name[:12]}", callback_data=f"reject_user_{uid_str}_{request_id}", icon_custom_emoji_id=emoji_id("cross"))
+
     keyboard.adjust(2)
+    if last_page:
+        navigation = InlineKeyboardBuilder()
+        if page > 0:
+            navigation.button(text="Предыдущая", callback_data=f"admin_pending_requests_{page - 1}")
+        if page < last_page:
+            navigation.button(text="Следующая", callback_data=f"admin_pending_requests_{page + 1}")
+        keyboard.row(*navigation.buttons)
+        text += f"\nСтраница {page + 1} из {last_page + 1}"
+    keyboard.button(text="Назад", callback_data="admin_manage_users", icon_custom_emoji_id=emoji_id("back"))
     await callback.message.edit_text(text, reply_markup=keyboard.as_markup(), parse_mode="HTML")
     await callback.answer()
 
-@admin_router.callback_query(F.data.startswith("approve_user_"))
-async def admin_approve_user(callback: CallbackQuery, bot: Bot):
-    """Одобрение заявки на доступ"""
-    user_id_str = callback.data.replace("approve_user_", "")
-    user_id = int(user_id_str)
-    
-    req_data = await db.get_access_request(user_id)
-    await db.remove_access_request(user_id)
-    await db.add_allowed_user(user_id)
-    
-    user_name = f"ID {user_id}"
-    if req_data:
-        user_name = req_data.get("full_name") or user_name
-        if req_data.get("username"):
-            user_name += f" (@{req_data['username']})"
-    user_name = html.escape(user_name, quote=False)
-    
-    keyboard = InlineKeyboardBuilder()
-    keyboard.button(text="В панель управления", callback_data="admin_manage_users", icon_custom_emoji_id=emoji_id("back"))
-    
-    await callback.message.edit_text(
-        f"{E_CHECK} <b>Заявка одобрена!</b>\n\n"
-        f"{E_USER} Пользователь: {user_name}\n"
-        f"• ID: <code>{user_id}</code>\n\n"
-        f"Пользователь добавлен в список разрешенных участников.",
-        reply_markup=keyboard.as_markup(),
-        parse_mode="HTML"
-    )
-    await callback.answer("Пользователь одобрен!")
-    
-    msg = (
-        f"{E_PARTY} <b>Ваша заявка на участие в Тайном Санте одобрена!</b>\n\n"
-        "Теперь вы можете зарегистрироваться. Нажмите /start, чтобы начать участие!"
-    )
-    await send_message_safe(bot, user_id, msg, parse_mode="HTML")
+@admin_router.callback_query(F.data.startswith(("approve_user_", "reject_user_")))
+async def admin_resolve_access_request(callback: CallbackQuery, bot: Bot):
+    approve = callback.data.startswith("approve_user_")
+    prefix = "approve_user_" if approve else "reject_user_"
+    uid, _, request_id = callback.data.removeprefix(prefix).partition("_")
+    request = await db.resolve_access_request(int(uid), request_id, approve) if uid.isdecimal() and request_id else None
+    if request is None:
+        await callback.answer("Заявка уже обработана или кнопка устарела. Откройте список заявок.", show_alert=True)
+        return
 
-@admin_router.callback_query(F.data.startswith("reject_user_"))
-async def admin_reject_user(callback: CallbackQuery, bot: Bot):
-    """Отклонение заявки на доступ"""
-    user_id_str = callback.data.replace("reject_user_", "")
-    user_id = int(user_id_str)
-    
-    req_data = await db.get_access_request(user_id)
-    await db.remove_access_request(user_id)
-    
-    user_name = f"ID {user_id}"
-    if req_data:
-        user_name = req_data.get("full_name") or user_name
-        if req_data.get("username"):
-            user_name += f" (@{req_data['username']})"
-    user_name = html.escape(user_name, quote=False)
-    
-    keyboard = InlineKeyboardBuilder()
-    keyboard.button(text="В панель управления", callback_data="admin_manage_users", icon_custom_emoji_id=emoji_id("back"))
-    
-    await callback.message.edit_text(
-        f"{E_CROSS} <b>Заявка отклонена.</b>\n\n"
-        f"{E_USER} Пользователь: {user_name}\n"
-        f"• ID: <code>{user_id}</code>",
-        reply_markup=keyboard.as_markup(),
-        parse_mode="HTML"
+    user_id = int(uid)
+    name = request.get("full_name") or f"ID {user_id}"
+    if request.get("username"):
+        name += f" (@{request['username']})"
+    name = html.escape(name, quote=False)
+    if approve:
+        result = f"{E_CHECK} <b>Заявка одобрена!</b>"
+        notification = f"{E_PARTY} Ваша заявка одобрена. Нажмите /start, чтобы зарегистрироваться!"
+    else:
+        result = f"{E_CROSS} <b>Заявка отклонена.</b>"
+        notification = f"{E_CROSS} Ваша заявка на участие в Тайном Санте отклонена."
+
+    await callback.answer()
+    await send_message_safe(bot, user_id, notification, parse_mode="HTML")
+    await _safe_edit_or_replace(
+        callback, f"{result}\n\n{E_USER} Пользователь: {name}\n• ID: <code>{user_id}</code>",
+        get_back_keyboard("admin_pending_requests"),
     )
-    await callback.answer("Заявка отклонена.")
-    
-    msg = f"{E_CROSS} Ваша заявка на участие в Тайном Санте была отклонена администратором."
-    await send_message_safe(bot, user_id, msg, parse_mode="HTML")
 
 @admin_router.callback_query(F.data == "admin_add_user")
 async def admin_add_user_menu(callback: CallbackQuery, state: FSMContext):
@@ -311,14 +290,14 @@ async def admin_add_user_process(message: Message, state: FSMContext):
         # Проверяем заявки на доступ
         requests = await db.get_all_access_requests()
         matched_uid = None
-        for uid_str, rdata in requests.items():
-            if (rdata.get("username") or "").lower() == username:
-                matched_uid = int(uid_str)
+        for uid_str, request in requests.items():
+            if (request.get("username") or "").lower() == username:
+                candidate = int(uid_str)
+                if await db.resolve_access_request(candidate, request.get("request_id", "legacy"), approve=True):
+                    matched_uid = candidate
                 break
-        
+
         if matched_uid:
-            await db.remove_access_request(matched_uid)
-            await db.add_allowed_user(matched_uid)
             await state.clear()
             keyboard = InlineKeyboardBuilder()
             keyboard.button(text="Открыть карточку", callback_data=f"admin_user_view_{matched_uid}", icon_custom_emoji_id=emoji_id("user"))
@@ -333,7 +312,7 @@ async def admin_add_user_process(message: Message, state: FSMContext):
             return
 
         await message.answer(
-            f"{E_INFO} Бот пока не встречал пользователя <b>@{username}</b>.\n\n"
+            f"{E_INFO} Бот пока не встречал пользователя <b>@{html.escape(username)}</b>.\n\n"
             f"Чтобы добавить его, есть два простых варианта:\n"
             f"1. Попросите его перейти в бота и нажать <i>«Подать заявку на участие»</i> — вам сразу придет кнопка подтверждения.\n"
             f"2. Или отправьте его числовой Telegram ID (его можно узнать через @userinfobot).",
@@ -579,6 +558,7 @@ async def admin_user_msg_start(callback: CallbackQuery, state: FSMContext):
     name = (user_data.get("display_name") or user_data.get("username") or f"ID {uid}") if user_data else f"ID {uid}"
     name = html.escape(name, quote=False)
     
+    await state.clear()
     await state.update_data(target_user_id=uid, target_user_name=name)
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text="Отмена", callback_data=f"admin_user_view_{uid}", icon_custom_emoji_id=emoji_id("cross"))
@@ -1400,7 +1380,11 @@ async def admin_reset_distribution_confirm(callback: CallbackQuery):
 @admin_router.callback_query(F.data == "admin_reset_distribution")
 async def admin_reset_distribution(callback: CallbackQuery):
     """Сброс распределения"""
-    success = await db.reset_distribution()
+    if game_delivery_lock.locked():
+        await callback.answer("Идёт отправка сообщений. Повторите сброс после её завершения.", show_alert=True)
+        return
+    async with game_delivery_lock:
+        success = await db.reset_distribution()
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text="Назад", icon_custom_emoji_id=emoji_id("back"), callback_data="admin_distribution_menu")
     
@@ -1426,9 +1410,9 @@ async def _render_exclusions_menu(callback: CallbackQuery, state: FSMContext, pa
         f"• Активных запретов: <b>{len(exclusions)}</b>\n"
     )
     if exclusions:
-        text += f"\n<i>Нажмите на пару ниже, чтобы удалить запрет:</i>"
+        text += "\n<i>Нажмите на пару ниже, чтобы удалить запрет:</i>"
     else:
-        text += f"\n<i>Список исключений пока пуст.</i>"
+        text += "\n<i>Список исключений пока пуст.</i>"
 
     await callback.message.edit_text(
         text,
@@ -1594,6 +1578,10 @@ async def admin_excl_clear(callback: CallbackQuery, state: FSMContext):
     await db.clear_pair_exclusions()
     await _render_exclusions_menu(callback, state)
 
+def _telegram_html_length(text: str) -> int:
+    return len(html.unescape(re.sub(r"<[^>]*>", "", text)))
+
+
 async def prepare_and_show_broadcast_preview(
     message: Message,
     state: FSMContext,
@@ -1618,79 +1606,46 @@ async def prepare_and_show_broadcast_preview(
         )
         return False
 
-    # Проверка лимитов длины Telegram
-    if photo_id and len(raw_html) > 1024:
-        await message.answer(
-            f"{E_CROSS} Подпись к фотографии слишком длинная ({len(raw_html)}/1024 симв.). Пожалуйста, сократите текст.",
-            parse_mode="HTML"
-        )
-        return False
-    elif not photo_id and len(raw_html) > 4000:
-        await message.answer(
-            f"{E_CROSS} Сообщение слишком длинное ({len(raw_html)}/4000 симв.). Пожалуйста, сократите текст.",
-            parse_mode="HTML"
-        )
-        return False
-
     rendered_body = render_text_with_custom_emojis(raw_html)
-    final_message_text = f"{header}\n\n{rendered_body}" if header else rendered_body
+    final_message_text = f"{header}\n\n{rendered_body}" if header and rendered_body else header or rendered_body
 
-    # Проверяем итоговую длину (с заголовком и премиум-эмодзи), чтобы не резать HTML-теги
-    if photo_id and len(final_message_text) > 1024:
+    limit = 1024 if photo_id else 4096
+    text_length = _telegram_html_length(final_message_text)
+    if text_length > limit:
         await message.answer(
-            f"{E_CROSS} Подпись к фотографии вместе с заголовком слишком длинная ({len(final_message_text)}/1024 симв.). Пожалуйста, сократите текст.",
-            parse_mode="HTML"
+            f"{E_CROSS} Сообщение вместе с заголовком слишком длинное ({text_length}/{limit} симв.). "
+            "Пожалуйста, сократите текст.",
+            parse_mode="HTML",
         )
         return False
-    elif not photo_id and len(final_message_text) > 4096:
-        await message.answer(
-            f"{E_CROSS} Сообщение вместе с заголовком слишком длинное ({len(final_message_text)}/4096 симв.). Пожалуйста, сократите текст.",
-            parse_mode="HTML"
-        )
-        return False
+
+    preview_id = uuid.uuid4().hex[:12]
+    preview_heading = (
+        f"{E_SEARCH} <b>Предпросмотр сообщения для получателей:</b>\n"
+        f"<blockquote><b>Кому:</b> {target_desc} ({len(recipient_ids)} чел.)</blockquote>"
+    )
+    preview_text = f"{preview_heading}\n\n{final_message_text}"
+    preview_kb = get_broadcast_preview_keyboard(preview_id)
+    combined = _telegram_html_length(preview_text) <= limit
+    body = preview_text if combined else final_message_text
+    markup = preview_kb if combined else None
+
+    if photo_id:
+        await message.answer_photo(photo=photo_id, caption=body, reply_markup=markup, parse_mode="HTML")
+    else:
+        await message.answer(body, reply_markup=markup, parse_mode="HTML")
+    if not combined:
+        await message.answer(preview_heading, reply_markup=preview_kb, parse_mode="HTML")
 
     await state.update_data(
+        broadcast_id=preview_id,
         broadcast_recipient_ids=recipient_ids,
         broadcast_final_text=final_message_text,
         broadcast_photo_id=photo_id,
         broadcast_target_desc=target_desc,
         broadcast_cancel_callback=cancel_callback,
-        broadcast_back_state=back_state.state if back_state else None
+        broadcast_back_state=back_state.state if back_state else None,
     )
-
-    caption_preview = (
-        f"{E_SEARCH} <b>Предпросмотр сообщения для получателей:</b>\n"
-        f"<blockquote><b>Кому:</b> {target_desc} ({len(recipient_ids)} чел.)</blockquote>\n\n"
-        f"{final_message_text}"
-    )
-
-    preview_kb = get_broadcast_preview_keyboard(cancel_callback)
-
-    if photo_id:
-        if len(caption_preview) <= 1024:
-            await message.answer_photo(
-                photo=photo_id,
-                caption=caption_preview,
-                reply_markup=preview_kb,
-                parse_mode="HTML"
-            )
-        else:
-            await message.answer_photo(
-                photo=photo_id,
-                caption=final_message_text,
-                parse_mode="HTML"
-            )
-            await message.answer(
-                f"{E_SEARCH} <b>Предпросмотр:</b>\n<blockquote><b>Кому:</b> {target_desc} ({len(recipient_ids)} чел.)</blockquote>",
-                reply_markup=preview_kb,
-                parse_mode="HTML"
-            )
-    else:
-        await message.answer(
-            caption_preview,
-            reply_markup=preview_kb,
-            parse_mode="HTML"
-        )
     return True
 
 @admin_router.callback_query(F.data == "admin_notify_all")
@@ -1711,6 +1666,7 @@ async def admin_notify_all_menu(callback: CallbackQuery, state: FSMContext):
         reply_markup=get_back_keyboard("admin_broadcasts_menu"),
         parse_mode="HTML"
     )
+    await state.clear()
     await state.set_state(AdminNotifyAll.entering_message)
     await callback.answer()
 
@@ -1753,6 +1709,7 @@ async def admin_notify_all_users_menu(callback: CallbackQuery, state: FSMContext
         reply_markup=get_back_keyboard("admin_broadcasts_menu"),
         parse_mode="HTML"
     )
+    await state.clear()
     await state.set_state(AdminNotifyAllUsers.entering_message)
     await callback.answer()
 
@@ -1786,6 +1743,7 @@ async def admin_notify_selected_menu(callback: CallbackQuery, state: FSMContext)
         if str(uid) not in users:
             users[str(uid)] = {"username": "", "display_name": "", "registered": False}
     
+    await state.clear()
     await state.update_data(selected_users=[], users=users, select_page=0)
     await _safe_edit_or_replace(
         callback,
@@ -1876,7 +1834,7 @@ async def admin_notify_selected_process(message: Message, state: FSMContext):
     ):
         await state.set_state(AdminNotifySelected.confirming)
 
-@admin_router.callback_query(F.data == "broadcast_confirm_send")
+@admin_router.callback_query(F.data.startswith("broadcast_confirm_send"))
 async def broadcast_confirm_send_handler(callback: CallbackQuery, state: FSMContext, bot: Bot):
     """Подтверждение и запуск отправки рассылки / личного сообщения"""
     state_data = await state.get_data()
@@ -1885,19 +1843,22 @@ async def broadcast_confirm_send_handler(callback: CallbackQuery, state: FSMCont
     photo_id = state_data.get("broadcast_photo_id")
     cancel_callback = state_data.get("broadcast_cancel_callback", "admin_broadcasts_menu")
 
+    preview_id = state_data.get("broadcast_id")
+    if not preview_id or callback.data != f"broadcast_confirm_send_{preview_id}":
+        await callback.answer("Данные рассылки устарели или сообщение уже отправляется.", show_alert=True)
+        return
     if not recipient_ids or (not final_text and not photo_id):
-        await callback.answer("Данные рассылки устарели или не найдены", show_alert=True)
-        await state.clear()
+        await callback.answer("Не найдены получатели или содержимое сообщения.", show_alert=True)
         return
 
     await callback.answer()
-
     status_msg = await callback.message.answer(
         f"{E_HOURGLASS} <b>Выполняется отправка сообщений...</b>\n\n"
         f"Получателей: <b>{len(recipient_ids)}</b> чел. Пожалуйста, подождите.",
         parse_mode="HTML"
     )
 
+    await state.clear()
     success_count = 0
     fail_count = 0
     for uid in recipient_ids:
@@ -1914,8 +1875,6 @@ async def broadcast_confirm_send_handler(callback: CallbackQuery, state: FSMCont
             fail_count += 1
         await asyncio.sleep(0.05)
 
-    await state.clear()
-
     keyboard = InlineKeyboardBuilder()
     if cancel_callback.startswith("admin_user_view_"):
         uid = cancel_callback.replace("admin_user_view_", "")
@@ -1926,7 +1885,7 @@ async def broadcast_confirm_send_handler(callback: CallbackQuery, state: FSMCont
         keyboard.button(text="В центр рассылок", callback_data="admin_broadcasts_menu", icon_custom_emoji_id=emoji_id("back"))
 
     await status_msg.edit_text(
-        f"{E_CHECK} <b>Рассылка успешно завершена!</b>\n\n"
+        f"{E_INFO} <b>Рассылка завершена.</b>\n\n"
         f"<blockquote>• Успешно доставлено: <b>{success_count}</b>\n"
         f"• Ошибок / заблокировали бота: <b>{fail_count}</b>\n"
         f"• Всего получателей: <b>{len(recipient_ids)}</b></blockquote>",
@@ -1934,7 +1893,7 @@ async def broadcast_confirm_send_handler(callback: CallbackQuery, state: FSMCont
         parse_mode="HTML"
     )
 
-@admin_router.callback_query(F.data == "broadcast_edit_text")
+@admin_router.callback_query(F.data.startswith("broadcast_edit_text"))
 async def broadcast_edit_text_handler(callback: CallbackQuery, state: FSMContext):
     """Возврат к редактированию текста/фото рассылки"""
     state_data = await state.get_data()
@@ -1942,11 +1901,12 @@ async def broadcast_edit_text_handler(callback: CallbackQuery, state: FSMContext
     cancel_callback = state_data.get("broadcast_cancel_callback", "admin_broadcasts_menu")
     target_desc = state_data.get("broadcast_target_desc", "")
 
-    if not back_state:
+    preview_id = state_data.get("broadcast_id")
+    if not preview_id or not back_state or callback.data != f"broadcast_edit_text_{preview_id}":
         await callback.answer("Данные рассылки устарели или не найдены", show_alert=True)
-        await state.clear()
         return
 
+    await state.update_data(broadcast_id=None)
     await state.set_state(back_state)
 
     await callback.message.answer(
@@ -1957,6 +1917,21 @@ async def broadcast_edit_text_handler(callback: CallbackQuery, state: FSMContext
         parse_mode="HTML"
     )
     await callback.answer()
+
+@admin_router.callback_query(F.data.startswith("broadcast_cancel_"))
+async def broadcast_cancel_handler(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    preview_id = data.get("broadcast_id")
+    if not preview_id or callback.data != f"broadcast_cancel_{preview_id}":
+        await callback.answer("Предпросмотр устарел.", show_alert=True)
+        return
+    target = data["broadcast_cancel_callback"]
+    await state.clear()
+    await callback.answer("Отправка отменена.")
+    await callback.message.answer(
+        "Отправка отменена.", reply_markup=get_back_keyboard(target)
+    )
+
 
 @admin_router.callback_query(F.data == "admin_remind")
 async def admin_remind(callback: CallbackQuery, bot: Bot):
@@ -2012,114 +1987,95 @@ async def admin_remind(callback: CallbackQuery, bot: Bot):
 @admin_router.callback_query(F.data.startswith("mod_appr_"))
 async def admin_approve_note(callback: CallbackQuery, bot: Bot):
     """Одобрение анонимной записки администратором"""
-    note_id = callback.data.replace("mod_appr_", "")
-    note = await db.pop_pending_note(note_id)
-    
-    if not note:
-        await callback.answer("Эта записка уже была обработана другим администратором.", show_alert=True)
+    if game_delivery_lock.locked():
+        await callback.answer("Идёт отправка сообщений. Попробуйте ещё раз.", show_alert=True)
+        return
+    async with game_delivery_lock:
+        note_id = callback.data.replace("mod_appr_", "")
+        note = await db.get_pending_note(note_id)
+
+        if not note:
+            await callback.answer("Эта записка уже была обработана другим администратором.", show_alert=True)
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            return
+
+        sender_id = note["sender_id"]
+        target_id = note["target_id"]
+        note_type = note["note_type"]
+        text_content = note["text"]
+        escaped_text = html.escape(text_content, quote=False)
+
+        admin_uname = callback.from_user.username
+        admin_signature = f"@{admin_uname}" if admin_uname else html.escape(callback.from_user.first_name or "Админ", quote=False)
+
+        if note_type == "question":
+            receiver_text = (
+                f"{E_GIFT} <b>Вам пришла анонимная записка от вашего Тайного Санты!</b>\n\n"
+                f"<blockquote>«{escaped_text}»</blockquote>\n\n"
+                f"{E_SPARKLES} <i>Вы можете ответить Санте анонимно, нажав кнопку ниже:</i>"
+            )
+            receiver_kb = InlineKeyboardBuilder()
+            receiver_kb.button(
+                text="Ответить Санте",
+                callback_data="reply_santa",
+                icon_custom_emoji_id=emoji_id("new_message")
+            )
+            receiver_kb.adjust(1)
+
+            target_text, target_kb = receiver_text, receiver_kb
+            delivered_text = f"{E_CHECK} Ваша записка доставлена подопечному."
+        else:
+            santa_text = (
+                f"{E_MESSAGE} <b>Ответ от вашего подопечного!</b>\n\n"
+                f"<blockquote>«{escaped_text}»</blockquote>\n\n"
+                f"{E_SPARKLES} <i>Если хотите уточнить ещё что-то, вы можете задать новый вопрос:</i>"
+            )
+            santa_kb = InlineKeyboardBuilder()
+            santa_kb.button(
+                text="Задать ещё вопрос",
+                callback_data="ask_receiver",
+                icon_custom_emoji_id=emoji_id("new_message")
+            )
+            santa_kb.button(
+                text="Моя анкета",
+                callback_data="myinfo",
+                icon_custom_emoji_id=emoji_id("gift")
+            )
+            santa_kb.adjust(1)
+
+            target_text, target_kb = santa_text, santa_kb
+            delivered_text = f"{E_CHECK} Ваш ответ доставлен Тайному Санте."
+
+        success, _ = await send_message_safe(
+            bot, target_id, target_text, reply_markup=target_kb.as_markup(), parse_mode="HTML"
+        )
+        if not success:
+            await callback.answer("Доставка не удалась. Записка в очереди, можно повторить.", show_alert=True)
+            return
+
+        await db.finish_pending_note(note_id)
+        await callback.answer("Записка успешно одобрена и доставлена!")
+        await send_message_safe(bot, sender_id, delivered_text, parse_mode="HTML")
+        status_suffix = f"\n\n{E_CHECK} <b>Одобрено администратором {admin_signature}</b>"
         try:
-            await callback.message.edit_reply_markup(reply_markup=None)
+            new_text = callback.message.html_text + status_suffix
+            await callback.message.edit_text(new_text, reply_markup=None, parse_mode="HTML")
         except Exception:
             pass
-        return
-    
-    sender_id = note["sender_id"]
-    target_id = note["target_id"]
-    note_type = note["note_type"]
-    text_content = note["text"]
-    escaped_text = html.escape(text_content, quote=False)
-    
-    admin_uname = callback.from_user.username
-    admin_signature = f"@{admin_uname}" if admin_uname else html.escape(callback.from_user.first_name or "Админ", quote=False)
-    
-    if note_type == "question":
-        receiver_text = (
-            f"{E_GIFT} <b>Вам пришла анонимная записка от вашего Тайного Санты!</b>\n\n"
-            f"<blockquote>«{escaped_text}»</blockquote>\n\n"
-            f"{E_SPARKLES} <i>Вы можете ответить Санте анонимно, нажав кнопку ниже:</i>"
-        )
-        receiver_kb = InlineKeyboardBuilder()
-        receiver_kb.button(
-            text="Ответить Санте",
-            callback_data="reply_santa",
-            icon_custom_emoji_id=emoji_id("new_message")
-        )
-        receiver_kb.adjust(1)
-        
-        success, _ = await send_message_safe(bot, target_id, receiver_text, reply_markup=receiver_kb.as_markup(), parse_mode="HTML")
-        if success:
-            await send_message_safe(
-                bot, sender_id,
-                f"{E_CHECK} <b>Ваша записка проверена администратором и доставлена подопечному!</b>\n\n"
-                f"{E_HOURGLASS} Как только он ответит, вам придёт уведомление.",
-                parse_mode="HTML"
-            )
-        else:
-            await send_message_safe(
-                bot, sender_id,
-                f"{E_WARNING} Записка была одобрена, но её не удалось доставить подопечному (возможно, пользователь заблокировал бота).",
-                parse_mode="HTML"
-            )
-    else:
-        santa_text = (
-            f"{E_MESSAGE} <b>Ответ от вашего подопечного!</b>\n\n"
-            f"<blockquote>«{escaped_text}»</blockquote>\n\n"
-            f"{E_SPARKLES} <i>Если хотите уточнить ещё что-то, вы можете задать новый вопрос:</i>"
-        )
-        santa_kb = InlineKeyboardBuilder()
-        santa_kb.button(
-            text="Задать ещё вопрос",
-            callback_data="ask_receiver",
-            icon_custom_emoji_id=emoji_id("new_message")
-        )
-        santa_kb.button(
-            text="Моя анкета",
-            callback_data="myinfo",
-            icon_custom_emoji_id=emoji_id("gift")
-        )
-        santa_kb.adjust(1)
-        
-        success, _ = await send_message_safe(bot, target_id, santa_text, reply_markup=santa_kb.as_markup(), parse_mode="HTML")
-        if success:
-            await send_message_safe(
-                bot, sender_id,
-                f"{E_CHECK} <b>Ваш ответ проверен администратором и доставлен вашему Тайному Санте!</b>",
-                parse_mode="HTML"
-            )
-        else:
-            await send_message_safe(
-                bot, sender_id,
-                f"{E_WARNING} Ответ был одобрен, но Санта временно недоступен.",
-                parse_mode="HTML"
-            )
-            
-    if success:
-        await db.save_anonymous_note(
-            from_user_id=sender_id,
-            to_user_id=target_id,
-            note_type=note_type,
-            text=text_content
-        )
-        await db.increment_notes_stat("approved")
-        status_suffix = f"\n\n{E_CHECK} <b>Одобрено администратором {admin_signature}</b>"
-        answer_text = "Записка успешно одобрена и доставлена!"
-    else:
-        status_suffix = f"\n\n{E_WARNING} <b>Одобрено {admin_signature}, но не доставлено (получатель недоступен)</b>"
-        answer_text = "Записка одобрена, но получатель недоступен."
 
-    try:
-        new_text = callback.message.html_text + status_suffix
-        await callback.message.edit_text(new_text, reply_markup=None, parse_mode="HTML")
-    except Exception:
-        pass
-    await callback.answer(answer_text)
 
 @admin_router.callback_query(F.data.startswith("mod_rejl_"))
 async def admin_reject_note(callback: CallbackQuery, bot: Bot):
     """Отклонение анонимной записки администратором"""
-    note_id = callback.data.replace("mod_rejl_", "")
-    note = await db.pop_pending_note(note_id)
-    
+    if game_delivery_lock.locked():
+        await callback.answer("Идёт отправка сообщений. Попробуйте ещё раз.", show_alert=True)
+        return
+    note_id = callback.data.removeprefix("mod_rejl_")
+    async with game_delivery_lock:
+        note = await db.pop_pending_note(note_id)
     if not note:
         await callback.answer("Эта записка уже была обработана.", show_alert=True)
         try:
@@ -2127,11 +2083,11 @@ async def admin_reject_note(callback: CallbackQuery, bot: Bot):
         except Exception:
             pass
         return
-    
+
     sender_id = note["sender_id"]
     admin_uname = callback.from_user.username
     admin_signature = f"@{admin_uname}" if admin_uname else html.escape(callback.from_user.first_name or "Админ", quote=False)
-    
+
     await send_message_safe(
         bot, sender_id,
         f"{E_CROSS} <b>Ваша записка была отклонена администратором.</b>\n\n"
@@ -2140,7 +2096,7 @@ async def admin_reject_note(callback: CallbackQuery, bot: Bot):
         parse_mode="HTML"
     )
     await db.increment_notes_stat("rejected")
-    
+
     try:
         new_text = callback.message.html_text + f"\n\n{E_CROSS} <b>Отклонено администратором {admin_signature}</b>"
         await callback.message.edit_text(new_text, reply_markup=None, parse_mode="HTML")
@@ -2158,16 +2114,16 @@ async def admin_reveal_confirm(callback: CallbackQuery):
     if not await db.is_distribution_done():
         await callback.answer("Распределение ещё не проведено!", show_alert=True)
         return
-    
+
     if await db.is_reveal_done():
         await callback.answer("Тайна Санты уже была раскрыта ранее!", show_alert=True)
         return
-    
+
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text="Да, раскрыть тайну всем!", callback_data="admin_reveal_do", icon_custom_emoji_id=emoji_id("party"))
     keyboard.button(text="Отмена", callback_data="admin_distribution_menu", icon_custom_emoji_id=emoji_id("back"))
     keyboard.adjust(1)
-    
+
     text = (
         f"{E_PARTY} <b>Финал игры: Раскрытие тайн Санты</b>\n\n"
         f"{E_WARNING} <b>Внимание!</b> Это действие завершает интригу игры.\n\n"
@@ -2182,66 +2138,76 @@ async def admin_reveal_confirm(callback: CallbackQuery):
 @admin_router.callback_query(F.data == "admin_reveal_do")
 async def admin_reveal_do(callback: CallbackQuery, bot: Bot):
     """Выполнение рассылки раскрытия тайн Санты"""
-    if not await db.is_distribution_done():
-        await callback.answer("Распределение ещё не проведено!", show_alert=True)
+    if game_delivery_lock.locked():
+        await callback.answer("Идёт отправка сообщений. Попробуйте ещё раз.", show_alert=True)
         return
-    if await db.is_reveal_done():
-        await callback.answer("Тайна уже раскрыта!", show_alert=True)
-        return
-    
-    await db.set_reveal_done(True)
-    pairs = await db.get_distribution_pairs()
-    
-    santa_map = {}
-    receiver_map = {}
-    all_users = set()
-    
-    for p in pairs:
-        giver_id = p["giver_id"]
-        receiver_id = p["receiver_id"]
-        all_users.add(giver_id)
-        all_users.add(receiver_id)
-        santa_map[receiver_id] = html.escape(str(p["giver_name"]), quote=False)
-        receiver_map[giver_id] = (html.escape(str(p["receiver_name"]), quote=False), p["receiver_key"])
-    
-    success_count = 0
-    fail_count = 0
-    
-    for uid in all_users:
-        santa_name = santa_map.get(uid, "Таинственный Санта")
-        receiver_info = receiver_map.get(uid)
-        if receiver_info:
-            receiver_name, receiver_key = receiver_info
-            rec_text = f"• А вы дарили подарок для: <b>{receiver_name}</b> (Код: <code>#{receiver_key}</code>)\n"
-        else:
-            rec_text = ""
-        
-        reveal_msg = (
-            f"{E_PARTY} <b>ТАЙНА САНТЫ РАСКРЫТА!</b>\n\n"
-            f"{E_GIFT} <b>Вашим Тайным Сантой был(а):</b>\n"
-            f"{E_CROWN} <b>{santa_name}</b>!\n\n"
-            f"{rec_text}\n"
-            f"{E_SPARKLES} <i>Надеемся, подарки принесли вам море радости и новогоднего настроения!\n"
-            f"Счастливого Нового Года!</i>"
+    async with game_delivery_lock:
+        if not await db.is_distribution_done():
+            await callback.answer("Распределение ещё не проведено!", show_alert=True)
+            return
+        if await db.is_reveal_done():
+            await callback.answer("Тайна уже раскрыта!", show_alert=True)
+            return
+
+        await callback.answer("Начинаю отправку.")
+        pairs = await db.get_distribution_pairs()
+
+        santa_map = {}
+        receiver_map = {}
+        all_users = set()
+
+        for p in pairs:
+            giver_id = p["giver_id"]
+            receiver_id = p["receiver_id"]
+            all_users.add(giver_id)
+            all_users.add(receiver_id)
+            santa_map[receiver_id] = html.escape(str(p["giver_name"]), quote=False)
+            receiver_map[giver_id] = (html.escape(str(p["receiver_name"]), quote=False), p["receiver_key"])
+
+        delivered = await db.get_reveal_deliveries()
+        remaining = all_users - delivered
+        fail_count = 0
+
+        for uid in sorted(remaining):
+            santa_name = santa_map.get(uid, "Таинственный Санта")
+            receiver_info = receiver_map.get(uid)
+            if receiver_info:
+                receiver_name, receiver_key = receiver_info
+                rec_text = f"• А вы дарили подарок для: <b>{receiver_name}</b> (Код: <code>#{receiver_key}</code>)\n"
+            else:
+                rec_text = ""
+
+            reveal_msg = (
+                f"{E_PARTY} <b>ТАЙНА САНТЫ РАСКРЫТА!</b>\n\n"
+                f"{E_GIFT} <b>Вашим Тайным Сантой был(а):</b>\n"
+                f"{E_CROWN} <b>{santa_name}</b>!\n\n"
+                f"{rec_text}\n"
+                f"{E_SPARKLES} <i>Надеемся, подарки принесли вам море радости и новогоднего настроения!\n"
+                f"Счастливого Нового Года!</i>"
+            )
+
+            ok, _ = await send_message_safe(bot, uid, reveal_msg, parse_mode="HTML")
+            if ok:
+                await db.record_reveal_delivery(uid)
+                delivered.add(uid)
+            else:
+                fail_count += 1
+            await asyncio.sleep(0.05)
+
+        complete = all_users == delivered
+        if complete:
+            await db.set_reveal_done(True)
+        keyboard = InlineKeyboardBuilder()
+        if fail_count:
+            keyboard.button(text="Повторить недоставленные", callback_data="admin_reveal_do", icon_custom_emoji_id=emoji_id("repeat"))
+        keyboard.button(text="В админ-панель", callback_data="admin_panel", icon_custom_emoji_id=emoji_id("back"))
+        keyboard.adjust(1)
+
+        title = f"{E_CHECK} Тайна Санты раскрыта!" if complete else f"{E_WARNING} Раскрытие доставлено частично."
+        await _safe_edit_or_replace(
+            callback,
+            f"<b>{title}</b>\n\n"
+            f"• Доставлено всего: <b>{len(delivered)}/{len(all_users)}</b>\n"
+            f"• Не доставлено: <b>{fail_count}</b>",
+            reply_markup=keyboard.as_markup(),
         )
-        
-        ok, _ = await send_message_safe(bot, uid, reveal_msg, parse_mode="HTML")
-        if ok:
-            success_count += 1
-        else:
-            fail_count += 1
-        await asyncio.sleep(0.05)
-    
-    keyboard = InlineKeyboardBuilder()
-    keyboard.button(text="В админ-панель", callback_data="admin_panel", icon_custom_emoji_id=emoji_id("back"))
-    keyboard.adjust(1)
-    
-    await callback.message.edit_text(
-        f"{E_CHECK} <b>Тайна Санты успешно раскрыта!</b>\n\n"
-        f"• Успешно уведомлено: <b>{success_count}</b> участников\n"
-        f"• Не доставлено: <b>{fail_count}</b>\n\n"
-        f"{E_PARTY} <b>Игра «Тайный Санта» успешно завершена!</b>",
-        reply_markup=keyboard.as_markup(),
-        parse_mode="HTML"
-    )
-    await callback.answer()

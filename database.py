@@ -163,6 +163,10 @@ class Database:
                         value INTEGER NOT NULL DEFAULT 0
                     );
 
+                    CREATE TABLE IF NOT EXISTS reveal_deliveries (
+                        user_id INTEGER PRIMARY KEY
+                    );
+
                     CREATE TABLE IF NOT EXISTS pair_exclusions (
                         giver_id INTEGER NOT NULL,
                         receiver_id INTEGER NOT NULL,
@@ -465,6 +469,7 @@ class Database:
                 "INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)",
                 (int(user_id),)
             )
+            await conn.execute("DELETE FROM access_requests WHERE user_id = ?", (int(user_id),))
             await conn.commit()
             return cur.rowcount > 0
 
@@ -508,12 +513,13 @@ class Database:
     async def add_access_request(self, user_id: int, user_info: dict) -> bool:
         """Добавляет заявку на доступ"""
         async with self._get_conn() as conn:
-            await conn.execute(
-                "INSERT OR REPLACE INTO access_requests (user_id, payload) VALUES (?, ?)",
-                (int(user_id), json.dumps(user_info, ensure_ascii=False)),
+            cur = await conn.execute(
+                """INSERT OR IGNORE INTO access_requests (user_id, payload)
+                   SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_id = ?)""",
+                (int(user_id), json.dumps(user_info, ensure_ascii=False), int(user_id)),
             )
             await conn.commit()
-            return True
+            return cur.rowcount > 0
 
     @serialize_mutations
     async def remove_access_request(self, user_id: int) -> bool:
@@ -522,6 +528,24 @@ class Database:
             cur = await conn.execute("DELETE FROM access_requests WHERE user_id = ?", (int(user_id),))
             await conn.commit()
             return cur.rowcount > 0
+
+    @serialize_mutations
+    async def resolve_access_request(self, user_id: int, request_id: str, approve: bool) -> Optional[dict]:
+        """Обрабатывает только ту заявку, которой принадлежит кнопка."""
+        async with self._get_conn() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute("SELECT payload FROM access_requests WHERE user_id = ?", (user_id,))
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            request = json.loads(row["payload"])
+            if request.get("request_id", "legacy") != request_id:
+                return None
+            await conn.execute("DELETE FROM access_requests WHERE user_id = ?", (user_id,))
+            if approve:
+                await conn.execute("INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)", (user_id,))
+            await conn.commit()
+            return request
 
     async def get_access_request(self, user_id: int) -> Optional[dict]:
         """Получает данные заявки на доступ"""
@@ -584,12 +608,13 @@ class Database:
         gender: str,
         wish: str,
         wish_link: str,
-        key: int,
+        key: Optional[int] = None,
         display_name: str = ""
     ) -> Tuple[bool, str]:
         """Добавляет нового участника. Возвращает (успех, причина отказа)"""
         uid = int(user_id)
         async with self._get_conn() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             cur = await conn.execute("SELECT 1 FROM users WHERE user_id = ?", (uid,))
             if await cur.fetchone() is not None:
                 return False, "already_registered"
@@ -604,9 +629,12 @@ class Database:
             if cnt_row["cnt"] >= total_participants:
                 return False, "limit_reached"
 
-            cur = await conn.execute("SELECT 1 FROM users WHERE key = ?", (int(key),))
-            if await cur.fetchone() is not None:
-                return False, "key_taken"
+            if key is None:
+                key = await self._find_available_key(conn)
+            else:
+                cur = await conn.execute("SELECT 1 FROM users WHERE key = ?", (int(key),))
+                if await cur.fetchone() is not None:
+                    return False, "key_taken"
 
             await conn.execute(
                 """
@@ -763,31 +791,36 @@ class Database:
     async def generate_unique_key(self) -> int:
         """Генерирует уникальный случайный 5-значный код подарка (10000-99999) для полной анонимности"""
         async with self._get_conn() as conn:
-            cur = await conn.execute("SELECT key FROM reserved_keys UNION SELECT key FROM users")
-            used_keys = {int(r["key"]) for r in await cur.fetchall()}
-
-            key = None
-            for _ in range(10000):
-                candidate = random.randint(10000, 99999)
-                if candidate not in used_keys:
-                    key = candidate
-                    break
-
-            if key is None:
-                cur = await conn.execute("SELECT value FROM meta WHERE key = 'next_key'")
-                row = await cur.fetchone()
-                next_key = int(row["value"]) if row else 100000
-                key = max(next_key, 100000)
-                while key in used_keys:
-                    key += 1
-                await conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('next_key', ?)",
-                    (str(key + 1),),
-                )
-
+            await conn.execute("BEGIN IMMEDIATE")
+            key = await self._find_available_key(conn)
             await conn.execute("INSERT OR IGNORE INTO reserved_keys (key) VALUES (?)", (key,))
             await conn.commit()
             return key
+
+    @staticmethod
+    async def _find_available_key(conn: aiosqlite.Connection) -> int:
+        cur = await conn.execute("SELECT key FROM reserved_keys UNION SELECT key FROM users")
+        used_keys = {int(r["key"]) for r in await cur.fetchall()}
+
+        key = None
+        for _ in range(10000):
+            candidate = random.randint(10000, 99999)
+            if candidate not in used_keys:
+                key = candidate
+                break
+
+        if key is None:
+            cur = await conn.execute("SELECT value FROM meta WHERE key = 'next_key'")
+            row = await cur.fetchone()
+            next_key = int(row["value"]) if row else 100000
+            key = max(next_key, 100000)
+            while key in used_keys:
+                key += 1
+            await conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('next_key', ?)",
+                (str(key + 1),),
+            )
+        return key
 
     @serialize_mutations
     async def release_reserved_key(self, key: int) -> None:
@@ -1134,6 +1167,7 @@ class Database:
             )
             await conn.execute("DELETE FROM manual_distributions")
             await conn.execute("DELETE FROM pending_notes")
+            await conn.execute("DELETE FROM reveal_deliveries")
             await self._set_setting(conn, "reveal_done", "0")
             await conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('auto_distribution_done', '0')"
@@ -1219,8 +1253,11 @@ class Database:
         ws = wb.active
         ws.title = "Участники"
         ws.append(headers)
-        for row in rows:
-            ws.append(row)
+        for row_index, row in enumerate(rows, start=2):
+            for column_index, value in enumerate(row, start=1):
+                cell = ws.cell(row=row_index, column=column_index, value=value)
+                if isinstance(value, str):
+                    cell.data_type = "s"
 
         for column in ws.columns:
             max_length = 0
@@ -1348,26 +1385,50 @@ class Database:
     async def save_anonymous_note(self, from_user_id: int, to_user_id: int, note_type: str, text: str) -> None:
         """Сохраняет анонимную записку (вопрос или ответ) в историю"""
         async with self._get_conn() as conn:
-            await conn.execute(
-                """
-                INSERT INTO anonymous_notes (from_user_id, to_user_id, note_type, text, timestamp)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    int(from_user_id),
-                    int(to_user_id),
-                    note_type,
-                    text,
-                    datetime.datetime.now().isoformat(),
-                ),
+            await self._insert_anonymous_note(conn, from_user_id, to_user_id, note_type, text)
+            await conn.commit()
+
+    @staticmethod
+    async def _insert_anonymous_note(
+        conn: aiosqlite.Connection, from_user_id: int, to_user_id: int, note_type: str, text: str
+    ) -> None:
+        await conn.execute(
+            """
+            INSERT INTO anonymous_notes (from_user_id, to_user_id, note_type, text, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                int(from_user_id),
+                int(to_user_id),
+                note_type,
+                text,
+                datetime.datetime.now().isoformat(),
+            ),
+        )
+        await conn.execute(
+            """
+            DELETE FROM anonymous_notes
+            WHERE id NOT IN (
+                SELECT id FROM anonymous_notes ORDER BY id DESC LIMIT 500
             )
+            """
+        )
+
+    @serialize_mutations
+    async def finish_pending_note(self, note_id: str) -> None:
+        """Переносит доставленную записку в историю и обновляет статистику."""
+        async with self._get_conn() as conn:
+            cur = await conn.execute("SELECT * FROM pending_notes WHERE note_id = ?", (note_id,))
+            note = await cur.fetchone()
+            if note is None:
+                return
+            await self._insert_anonymous_note(
+                conn, note["sender_id"], note["target_id"], note["note_type"], note["text"]
+            )
+            await conn.execute("DELETE FROM pending_notes WHERE note_id = ?", (note_id,))
             await conn.execute(
-                """
-                DELETE FROM anonymous_notes
-                WHERE id NOT IN (
-                    SELECT id FROM anonymous_notes ORDER BY id DESC LIMIT 500
-                )
-                """
+                """INSERT INTO notes_stats (key, value) VALUES ('approved', 1)
+                   ON CONFLICT(key) DO UPDATE SET value = value + 1"""
             )
             await conn.commit()
 
@@ -1452,6 +1513,17 @@ class Database:
         """Устанавливает статус финального раскрытия Санты"""
         async with self._get_conn() as conn:
             await self._set_setting(conn, "reveal_done", "1" if done else "0")
+            await conn.commit()
+
+    async def get_reveal_deliveries(self) -> set[int]:
+        async with self._get_conn() as conn:
+            cur = await conn.execute("SELECT user_id FROM reveal_deliveries")
+            return {row["user_id"] for row in await cur.fetchall()}
+
+    @serialize_mutations
+    async def record_reveal_delivery(self, user_id: int) -> None:
+        async with self._get_conn() as conn:
+            await conn.execute("INSERT OR IGNORE INTO reveal_deliveries (user_id) VALUES (?)", (user_id,))
             await conn.commit()
 
     @serialize_mutations
