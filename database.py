@@ -221,6 +221,7 @@ class Database:
             "moderation_enabled": "1",
             "chat_enabled": "1",
             "reveal_done": "0",
+            "registration_deadline": get_default_registration_deadline().isoformat(),
         }
         for k, v in default_settings.items():
             await conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -650,6 +651,7 @@ class Database:
                 UPDATE users
                 SET wish = ?, wish_link = ?, wish_changes = wish_changes + 1
                 WHERE user_id = ? AND gift_to_user_id IS NULL AND wish_changes < 3
+                  AND NOT EXISTS (SELECT 1 FROM users WHERE gift_to_user_id IS NOT NULL)
                 """,
                 (new_wish, new_link, int(user_id)),
             )
@@ -665,6 +667,7 @@ class Database:
                 UPDATE users
                 SET gender = ?, gender_changed = 1
                 WHERE user_id = ? AND gift_to_user_id IS NULL AND gender_changed = 0
+                  AND NOT EXISTS (SELECT 1 FROM users WHERE gift_to_user_id IS NOT NULL)
                 """,
                 (new_gender, int(user_id)),
             )
@@ -712,7 +715,7 @@ class Database:
                 uid_str = str(row["user_id"])
                 user_data = self._row_to_user_dict(row)
 
-                if cleaned_query.isdigit() and user_data["key"] == int(cleaned_query):
+                if cleaned_query.isascii() and cleaned_query.isdigit() and user_data["key"] == int(cleaned_query):
                     results.append((uid_str, user_data))
                     seen_ids.add(uid_str)
                     continue
@@ -815,7 +818,7 @@ class Database:
         return len(set(receivers)) == len(participants) and set(receivers) == set(participants)
 
     async def _fetch_users_map(self, conn: aiosqlite.Connection) -> Dict[int, Dict]:
-        cur = await conn.execute("SELECT * FROM users")
+        cur = await conn.execute("SELECT * FROM users WHERE registered = 1")
         rows = await cur.fetchall()
         return {int(r["user_id"]): self._row_to_user_dict(r) for r in rows}
 
@@ -881,6 +884,51 @@ class Database:
             await conn.commit()
             return cur.rowcount
 
+    @staticmethod
+    def _find_bipartite_matching(
+        givers: List[int],
+        receivers: List[int],
+        exclusions: set[Tuple[int, int]],
+    ) -> Optional[Dict[int, int]]:
+        """Находит полное паросочетание даритель -> получатель с учётом самоисключений и pair_exclusions"""
+        if len(givers) != len(receivers):
+            return None
+        if not givers:
+            return {}
+
+        shuffled_givers = givers.copy()
+        random.shuffle(shuffled_givers)
+        receiver_to_giver: Dict[int, int] = {}
+
+        def assign_receiver(giver_id: int, seen_receivers: set[int]) -> bool:
+            candidates = receivers.copy()
+            random.shuffle(candidates)
+            for receiver_id in candidates:
+                if (
+                    receiver_id == giver_id
+                    or receiver_id in seen_receivers
+                    or (giver_id, receiver_id) in exclusions
+                ):
+                    continue
+                seen_receivers.add(receiver_id)
+                previous_giver = receiver_to_giver.get(receiver_id)
+                if previous_giver is None or assign_receiver(previous_giver, seen_receivers):
+                    receiver_to_giver[receiver_id] = giver_id
+                    return True
+            return False
+
+        for giver_id in shuffled_givers:
+            if not assign_receiver(giver_id, set()):
+                return None
+
+        giver_to_receiver = {
+            giver_id: receiver_id
+            for receiver_id, giver_id in receiver_to_giver.items()
+        }
+        if len(giver_to_receiver) != len(givers):
+            return None
+        return giver_to_receiver
+
     @serialize_mutations
     async def make_distribution(self) -> bool:
         """Создает автоматическое распределение Тайного Санты для оставшихся участников"""
@@ -890,7 +938,7 @@ class Database:
             participants = list(users_map.keys())
 
             remaining_givers = [
-                uid for uid in participants if not users_map[uid].get("gift_to_user_id")
+                uid for uid in participants if users_map[uid].get("gift_to_user_id") is None
             ]
             if not remaining_givers:
                 return False
@@ -903,38 +951,10 @@ class Database:
             remaining_receivers = [
                 uid for uid in participants if uid not in already_receivers
             ]
-            if len(remaining_givers) != len(remaining_receivers):
-                return False
-
-            random.shuffle(remaining_givers)
-            receiver_to_giver: Dict[int, int] = {}
-
-            def assign_receiver(giver_id: int, seen_receivers: set) -> bool:
-                candidates = remaining_receivers.copy()
-                random.shuffle(candidates)
-                for receiver_id in candidates:
-                    if (
-                        receiver_id == giver_id
-                        or receiver_id in seen_receivers
-                        or (giver_id, receiver_id) in exclusions
-                    ):
-                        continue
-                    seen_receivers.add(receiver_id)
-                    previous_giver = receiver_to_giver.get(receiver_id)
-                    if previous_giver is None or assign_receiver(previous_giver, seen_receivers):
-                        receiver_to_giver[receiver_id] = giver_id
-                        return True
-                return False
-
-            for giver_id in remaining_givers:
-                if not assign_receiver(giver_id, set()):
-                    return False
-
-            giver_to_receiver = {
-                giver_id: receiver_id
-                for receiver_id, giver_id in receiver_to_giver.items()
-            }
-            if len(giver_to_receiver) != len(remaining_givers):
+            giver_to_receiver = self._find_bipartite_matching(
+                remaining_givers, remaining_receivers, exclusions
+            )
+            if not giver_to_receiver:
                 return False
 
             for giver_id, receiver_id in giver_to_receiver.items():
@@ -976,6 +996,10 @@ class Database:
             if any(u.get("gift_to_user_id") == rid for u in users_map.values()):
                 return False
 
+            exclusions = await self._fetch_exclusions_set(conn)
+            if (gid, rid) in exclusions:
+                return False
+
             participants = list(users_map.keys())
             simulated_receivers = {
                 u.get("gift_to_user_id")
@@ -991,9 +1015,7 @@ class Database:
                 uid for uid in participants
                 if uid not in simulated_receivers
             ]
-            if len(remaining_givers) != len(remaining_receivers):
-                return False
-            if len(remaining_givers) == 1 and remaining_givers[0] == remaining_receivers[0]:
+            if self._find_bipartite_matching(remaining_givers, remaining_receivers, exclusions) is None:
                 return False
 
             receiver_data = users_map[rid]
@@ -1025,7 +1047,7 @@ class Database:
     async def get_all_users(self) -> Dict[str, Dict]:
         """Получает всех пользователей (для админа)"""
         async with self._get_conn() as conn:
-            cur = await conn.execute("SELECT * FROM users")
+            cur = await conn.execute("SELECT * FROM users WHERE registered = 1")
             rows = await cur.fetchall()
             return {str(r["user_id"]): self._row_to_user_dict(r) for r in rows}
 
@@ -1054,7 +1076,7 @@ class Database:
             return False, f"{E_CROSS} <b>Все участники уже распределены!</b>"
 
         async with self._get_conn() as conn:
-            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE gift_to_user_id IS NULL")
+            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE registered = 1 AND gift_to_user_id IS NULL")
             rem_count = int((await cur.fetchone())["cnt"])
 
         if rem_count == 0:
@@ -1159,6 +1181,10 @@ class Database:
         self._ensure_backup_dir()
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = os.path.join(BACKUP_DIR, f"{prefix}_{timestamp}.db")
+        counter = 2
+        while os.path.exists(backup_path):
+            backup_path = os.path.join(BACKUP_DIR, f"{prefix}_{timestamp}_{counter}.db")
+            counter += 1
 
         async with self._get_conn() as src_conn:
             async with aiosqlite.connect(backup_path) as dst_conn:
@@ -1238,7 +1264,10 @@ class Database:
                 has_distributions = True
                 row["Дарит ID"] = user_data["gift_to_user_id"]
                 row["Дарит имя"] = user_data.get("gift_to_name", "")
-                row["Дарит полу"] = "Мужской" if user_data.get("gift_to_gender") == "male" else "Женский"
+                row["Дарит полу"] = (
+                    "Мужской" if user_data.get("gift_to_gender") == "male"
+                    else ("Женский" if user_data.get("gift_to_gender") == "female" else "Не указан")
+                )
 
             excel_data.append(row)
 
@@ -1348,19 +1377,28 @@ class Database:
         limit: int = 5,
         window_seconds: int = 60
     ) -> bool:
-        """Проверяет, не превысил ли пользователь лимит отправки записок (по умолчанию 5 в минуту)"""
+        """Проверяет, не превысил ли пользователь лимит отправки записок (учитывая и очередь модерации)"""
         now = datetime.datetime.now()
+        uid = int(from_user_id)
         async with self._get_conn() as conn:
             cur = await conn.execute(
-                "SELECT timestamp FROM anonymous_notes WHERE from_user_id = ? ORDER BY id DESC LIMIT ?",
-                (int(from_user_id), int(limit)),
+                """
+                SELECT ts FROM (
+                    SELECT timestamp AS ts FROM anonymous_notes WHERE from_user_id = ?
+                    UNION ALL
+                    SELECT created_at AS ts FROM pending_notes WHERE sender_id = ?
+                )
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (uid, uid, int(limit)),
             )
             rows = await cur.fetchall()
 
         count = 0
         for row in rows:
             try:
-                note_time = datetime.datetime.fromisoformat(row["timestamp"])
+                note_time = datetime.datetime.fromisoformat(row["ts"])
                 if (now - note_time).total_seconds() <= window_seconds:
                     count += 1
                     if count >= limit:

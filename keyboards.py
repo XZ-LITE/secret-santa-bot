@@ -64,17 +64,27 @@ def get_admin_distribution_keyboard(is_distributed: bool = False, is_revealed: b
             keyboard.button(text="Тайна Санты раскрыта", callback_data="admin_noop", icon_custom_emoji_id=emoji_id("check"))
     keyboard.button(text="Исключения пар", callback_data="admin_exclusions_menu", icon_custom_emoji_id=emoji_id("ban"))
     keyboard.button(text="Статус распределения", callback_data="admin_distribution_status", icon_custom_emoji_id=emoji_id("stats"))
-    keyboard.button(text="Сбросить распределение", callback_data="admin_reset_distribution", icon_custom_emoji_id=emoji_id("repeat"))
+    keyboard.button(text="Сбросить распределение", callback_data="admin_reset_distribution_confirm", icon_custom_emoji_id=emoji_id("repeat"))
     keyboard.button(text="Назад в админ-панель", callback_data="admin_panel", icon_custom_emoji_id=emoji_id("back"))
     keyboard.adjust(1)
     return keyboard.as_markup()
 
-def get_admin_exclusions_keyboard(exclusions: List[Tuple[int, int]], users_map: Dict[str, Dict]):
-    """Клавиатура управления исключениями пар (кто кому не может дарить)"""
+def get_admin_exclusions_keyboard(
+    exclusions: List[Tuple[int, int]],
+    users_map: Dict[str, Dict],
+    page: int = 0,
+    per_page: int = 15,
+):
+    """Клавиатура управления исключениями пар (кто кому не может дарить) с пагинацией"""
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text="Добавить исключение", callback_data="admin_excl_add", icon_custom_emoji_id=emoji_id("add_user"))
 
-    for gid, rid in exclusions:
+    total = len(exclusions)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    page_items = exclusions[page * per_page:(page + 1) * per_page]
+
+    for gid, rid in page_items:
         g_data = users_map.get(str(gid), {})
         r_data = users_map.get(str(rid), {})
         g_name = g_data.get("display_name") or g_data.get("username") or f"ID {gid}"
@@ -88,11 +98,30 @@ def get_admin_exclusions_keyboard(exclusions: List[Tuple[int, int]], users_map: 
             icon_custom_emoji_id=emoji_id("link_broken"),
         )
 
+    if total_pages > 1:
+        keyboard.button(
+            text="Назад" if page > 0 else "•",
+            callback_data=f"admin_excl_page_{page - 1}" if page > 0 else "admin_noop",
+            icon_custom_emoji_id=emoji_id("back") if page > 0 else None,
+        )
+        keyboard.button(text=f"Стр. {page + 1}/{total_pages}", callback_data="admin_noop", icon_custom_emoji_id=emoji_id("file"))
+        keyboard.button(
+            text="Вперёд" if page < total_pages - 1 else "•",
+            callback_data=f"admin_excl_page_{page + 1}" if page < total_pages - 1 else "admin_noop",
+            icon_custom_emoji_id=emoji_id("forward") if page < total_pages - 1 else None,
+        )
+
     if exclusions:
         keyboard.button(text="Очистить все исключения", callback_data="admin_excl_clear", icon_custom_emoji_id=emoji_id("erase"))
 
     keyboard.button(text="Назад в распределение", callback_data="admin_distribution_menu", icon_custom_emoji_id=emoji_id("back"))
-    keyboard.adjust(1)
+    layout = [1] + [1] * len(page_items)
+    if total_pages > 1:
+        layout.append(3)
+    if exclusions:
+        layout.append(1)
+    layout.append(1)
+    keyboard.adjust(*layout)
     return keyboard.as_markup()
 
 def get_admin_broadcasts_keyboard():
@@ -259,39 +288,102 @@ def get_help_keyboard():
     keyboard.button(text="Назад", callback_data="back_to_main", icon_custom_emoji_id=emoji_id("back"))
     return keyboard.as_markup()
 
-def get_users_keyboard(users_data: Dict, callback_prefix: str = "user_", back_callback: str = "admin_panel"):
-    """Создает клавиатуру со списком пользователей"""
+def get_users_keyboard(
+    users_data: Dict,
+    callback_prefix: str = "user_",
+    back_callback: str = "admin_panel",
+    page: int = 0,
+    per_page: int = 15,
+):
+    """Создает клавиатуру со списком пользователей с пагинацией"""
     keyboard = InlineKeyboardBuilder()
-    
-    for user_id_str, user_data in users_data.items():
-        display_name = user_data.get("display_name") or user_data.get("username", f"ID {user_id_str}")
+    items = list(users_data.items())
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    page_items = items[page * per_page:(page + 1) * per_page]
+
+    for user_id_str, user_data in page_items:
+        display_name = user_data.get("display_name") or user_data.get("username") or f"ID {user_id_str}"
         button_text = f"{display_name} (ID: {user_id_str})"
+        if len(button_text) > 40:
+            button_text = button_text[:37] + "..."
         callback_data = f"{callback_prefix}{user_id_str}"
         keyboard.button(text=button_text, callback_data=callback_data, icon_custom_emoji_id=emoji_id("user"))
-    
+
+    if total_pages > 1:
+        keyboard.button(
+            text="Назад" if page > 0 else "•",
+            callback_data=f"{callback_prefix}page_{page - 1}" if page > 0 else "admin_noop",
+            icon_custom_emoji_id=emoji_id("back") if page > 0 else None,
+        )
+        keyboard.button(text=f"Стр. {page + 1}/{total_pages}", callback_data="admin_noop", icon_custom_emoji_id=emoji_id("file"))
+        keyboard.button(
+            text="Вперёд" if page < total_pages - 1 else "•",
+            callback_data=f"{callback_prefix}page_{page + 1}" if page < total_pages - 1 else "admin_noop",
+            icon_custom_emoji_id=emoji_id("forward") if page < total_pages - 1 else None,
+        )
+
     keyboard.button(text="Отмена", callback_data=back_callback, icon_custom_emoji_id=emoji_id("cross"))
-    keyboard.adjust(1)
+    layout = [1] * len(page_items)
+    if total_pages > 1:
+        layout.append(3)
+    layout.append(1)
+    keyboard.adjust(*layout)
     return keyboard.as_markup()
 
-def get_multi_select_keyboard(users_data: Dict, selected_users: Optional[List[str]] = None, back_callback: str = "admin_panel"):
-    """Создает клавиатуру для выбора нескольких пользователей"""
+def get_multi_select_keyboard(
+    users_data: Dict,
+    selected_users: Optional[List[str]] = None,
+    back_callback: str = "admin_panel",
+    page: int = 0,
+    per_page: int = 15,
+):
+    """Создает клавиатуру для выбора нескольких пользователей с пагинацией"""
     keyboard = InlineKeyboardBuilder()
     if selected_users is None:
         selected_users = []
-    
-    for user_id_str, user_data in users_data.items():
-        display_name = user_data.get("display_name") or user_data.get("username", f"ID {user_id_str}")
+
+    items = list(users_data.items())
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    page_items = items[page * per_page:(page + 1) * per_page]
+
+    for user_id_str, user_data in page_items:
+        display_name = user_data.get("display_name") or user_data.get("username")
+        button_text = f"{display_name} (ID: {user_id_str})" if display_name else f"ID {user_id_str} (не заполнил анкету)"
+        if len(button_text) > 40:
+            button_text = button_text[:37] + "..."
         is_sel = user_id_str in selected_users
         btn_icon = emoji_id("check") if is_sel else emoji_id("user")
-        button_text = f"{display_name} (ID: {user_id_str})"
         callback_data = f"select_{user_id_str}"
         keyboard.button(text=button_text, callback_data=callback_data, icon_custom_emoji_id=btn_icon)
-    
+
+    if total_pages > 1:
+        keyboard.button(
+            text="Назад" if page > 0 else "•",
+            callback_data=f"select_page_{page - 1}" if page > 0 else "admin_noop",
+            icon_custom_emoji_id=emoji_id("back") if page > 0 else None,
+        )
+        keyboard.button(text=f"Стр. {page + 1}/{total_pages}", callback_data="admin_noop", icon_custom_emoji_id=emoji_id("file"))
+        keyboard.button(
+            text="Вперёд" if page < total_pages - 1 else "•",
+            callback_data=f"select_page_{page + 1}" if page < total_pages - 1 else "admin_noop",
+            icon_custom_emoji_id=emoji_id("forward") if page < total_pages - 1 else None,
+        )
+
     if selected_users:
         keyboard.button(text="Продолжить с выбранными", callback_data="continue_with_selected", icon_custom_emoji_id=emoji_id("check"))
-    
+
     keyboard.button(text="Отмена", callback_data=back_callback, icon_custom_emoji_id=emoji_id("cross"))
-    keyboard.adjust(1)
+    layout = [1] * len(page_items)
+    if total_pages > 1:
+        layout.append(3)
+    if selected_users:
+        layout.append(1)
+    layout.append(1)
+    keyboard.adjust(*layout)
     return keyboard.as_markup()
 
 def get_distribution_confirmation_keyboard():

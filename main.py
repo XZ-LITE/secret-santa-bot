@@ -48,7 +48,12 @@ async def main():
     total_participants = await db.get_total_participants()
     allowed_users = await db.get_allowed_users()
     deadline = await db.get_registration_deadline()
-    bot_info = await bot.get_me()
+    try:
+        bot_info = await bot.get_me()
+    except Exception as e:
+        logging.error("Не удалось подключиться к Telegram API (проверьте BOT_TOKEN): %s", e)
+        await bot.session.close()
+        sys.exit(1)
 
     print("=" * 50)
     print("Бот Тайный Санта запущен!")
@@ -70,9 +75,12 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
-        scheduler_task.cancel()
+        tasks_to_cancel = [scheduler_task]
         if backup_task is not None:
-            backup_task.cancel()
+            tasks_to_cancel.append(backup_task)
+        for task in tasks_to_cancel:
+            task.cancel()
+        await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
         await bot.session.close()
         logging.info("Бот успешно остановлен.")
 

@@ -74,7 +74,6 @@ EMOJI_DATA: Dict[str, Tuple[str, str]] = {
     "ban": ("🚫", "5938215362473496448"),
     "link_broken": ("🔗", "6030864215139422409"),
     "user_ban": ("👤", "5893192487324880883"),
-    "schedule": ("📅", "5891100675042974129"),
 }
 
 # Динамический реестр всех 400 иконок из id.txt:
@@ -135,8 +134,10 @@ def emoji_id(name_or_id: str) -> str:
         return ""
     
     val = str(name_or_id).strip()
-    if val.isdigit():
-        return val
+    if val.isascii() and val.isdigit():
+        if val in ALL_EMOJIS_BY_ID or len(val) >= 15:
+            return val
+        return ""
         
     if val in EMOJI_DATA:
         return EMOJI_DATA[val][1]
@@ -158,10 +159,13 @@ def emoji_tag(name_or_id: str, fallback: Optional[str] = None) -> str:
     eid = ""
     fb = fallback
     
-    if val.isdigit():
-        eid = val
-        if eid in ALL_EMOJIS_BY_ID and not fb:
-            fb = ALL_EMOJIS_BY_ID[eid][0]
+    if val.isascii() and val.isdigit():
+        if val in ALL_EMOJIS_BY_ID:
+            eid = val
+            if not fb:
+                fb = ALL_EMOJIS_BY_ID[eid][0]
+        elif len(val) >= 15:
+            eid = val
     elif val in EMOJI_DATA:
         fb_default, eid = EMOJI_DATA[val]
         if not fb:
@@ -190,7 +194,11 @@ def render_text_with_custom_emojis(html_text: str) -> str:
     if not html_text:
         return ""
         
-    tokens = re.split(r'(<tg-emoji[^>]*>.*?</tg-emoji>|<[^>]+>)', html_text, flags=re.DOTALL)
+    tokens = re.split(
+        r'(<tg-emoji[^>]*>.*?</tg-emoji>|<code[^>]*>.*?</code>|<pre[^>]*>.*?</pre>|<[^>]+>)',
+        html_text,
+        flags=re.DOTALL,
+    )
     out = []
     
     for token in tokens:

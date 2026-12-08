@@ -30,7 +30,7 @@ INITIAL_ALLOWED_USERS: List[int] = _parse_id_list(
 DB_PATH: str = os.getenv("DB_PATH", "data/database.db")
 BACKUP_DIR: str = os.getenv("BACKUP_DIR", "backups")
 try:
-    GIFT_BUDGET: int = int(os.getenv("GIFT_BUDGET", "1000").strip())
+    GIFT_BUDGET: int = max(1, int(os.getenv("GIFT_BUDGET", "1000").strip()))
 except (ValueError, TypeError):
     GIFT_BUDGET = 1000
 

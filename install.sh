@@ -39,8 +39,8 @@ echo -e "${CYAN}${BOLD}▶ [1/5] Проверка и установка сист
 if command -v apt-get >/dev/null 2>&1; then
     echo -e "  ${CYAN}• Обновляем список пакетов (apt-get update)...${NC}"
     $SUDO apt-get update -qq || true
-    echo -e "  ${CYAN}• Устанавливаем curl, git, ca-certificates, gnupg...${NC}"
-    DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y curl git ca-certificates gnupg || true
+    echo -e "  ${CYAN}• Устанавливаем curl, git, ca-certificates, gnupg, python3...${NC}"
+    DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y curl git ca-certificates gnupg python3 || true
 fi
 
 # Проверка и установка Docker
@@ -162,9 +162,15 @@ if [ -f ".env" ]; then
 fi
 
 echo ""
-read -rp "4. Бюджет подарка в рублях [по умолчанию: ${CURRENT_BUDGET:-1000}]: " INPUT_BUDGET
-GIFT_BUDGET="${INPUT_BUDGET:-${CURRENT_BUDGET:-1000}}"
-GIFT_BUDGET=$(echo "$GIFT_BUDGET" | xargs)
+while true; do
+    read -rp "4. Бюджет подарка в рублях [по умолчанию: ${CURRENT_BUDGET:-1000}]: " INPUT_BUDGET
+    GIFT_BUDGET="${INPUT_BUDGET:-${CURRENT_BUDGET:-1000}}"
+    GIFT_BUDGET=$(echo "$GIFT_BUDGET" | xargs)
+    if [[ "$GIFT_BUDGET" =~ ^[1-9][0-9]*$ ]]; then
+        break
+    fi
+    echo -e "${RED}Бюджет должен быть положительным целым числом!${NC}"
+done
 
 # Запись в файл .env
 cat <<EOF > .env

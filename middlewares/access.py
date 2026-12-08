@@ -18,11 +18,15 @@ class AccessMiddleware(BaseMiddleware):
         user_id = None
         
         if event.message:
+            if event.message.chat.type != "private":
+                return
             if event.message.from_user:
                 user_id = event.message.from_user.id
             if event.message.text and event.message.text.startswith('/start'):
                 return await handler(event, data)
         elif event.callback_query:
+            if event.callback_query.message and event.callback_query.message.chat.type != "private":
+                return
             if event.callback_query.from_user:
                 user_id = event.callback_query.from_user.id
             callback_data = event.callback_query.data

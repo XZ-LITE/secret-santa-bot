@@ -38,9 +38,9 @@ COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 
 # Определение команды docker compose
 if docker compose version >/dev/null 2>&1; then
-    DOCKER_COMPOSE="docker compose --project-directory $SCRIPT_DIR -f $COMPOSE_FILE"
+    DOCKER_COMPOSE=(docker compose --project-directory "$SCRIPT_DIR" -f "$COMPOSE_FILE")
 elif command -v docker-compose >/dev/null 2>&1; then
-    DOCKER_COMPOSE="docker-compose --project-directory $SCRIPT_DIR -f $COMPOSE_FILE"
+    DOCKER_COMPOSE=(docker-compose --project-directory "$SCRIPT_DIR" -f "$COMPOSE_FILE")
 else
     echo -e "${RED}❌ Docker Compose не найден! Убедитесь, что Docker установлен.${NC}"
     exit 1
@@ -48,7 +48,7 @@ fi
 
 get_container_status() {
     local status
-    status=$($DOCKER_COMPOSE ps --status running -q 2>/dev/null)
+    status=$("${DOCKER_COMPOSE[@]}" ps --status running -q 2>/dev/null)
     if [ -n "$status" ]; then
         echo "running"
     else
@@ -71,7 +71,7 @@ cmd_status() {
     status=$(get_container_status)
     if [ "$status" = "running" ]; then
         echo -e "Состояние: ${GREEN}🟢 РАБОТАЕТ (Running)${NC}\n"
-        $DOCKER_COMPOSE ps
+        "${DOCKER_COMPOSE[@]}" ps
         echo ""
         echo -e "${CYAN}Использование ресурсов:${NC}"
         docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}" 2>/dev/null | grep -E "secret_santa|NAME"
@@ -129,7 +129,7 @@ except Exception as e:
 
 cmd_start() {
     echo -e "${YELLOW}🚀 Запуск контейнера бота...${NC}"
-    $DOCKER_COMPOSE up -d
+    "${DOCKER_COMPOSE[@]}" up -d
     if [ $? -eq 0 ]; then
         echo -e "${GREEN}✅ Бот успешно запущен!${NC}"
     else
@@ -139,7 +139,7 @@ cmd_start() {
 
 cmd_stop() {
     echo -e "${YELLOW}⏹️ Остановка контейнера бота...${NC}"
-    $DOCKER_COMPOSE down
+    "${DOCKER_COMPOSE[@]}" down
     if [ $? -eq 0 ]; then
         echo -e "${GREEN}✅ Бот успешно остановлен!${NC}"
     else
@@ -149,19 +149,19 @@ cmd_stop() {
 
 cmd_restart() {
     echo -e "${YELLOW}🔄 Перезапуск бота...${NC}"
-    $DOCKER_COMPOSE restart
+    "${DOCKER_COMPOSE[@]}" restart
     if [ $? -eq 0 ]; then
         echo -e "${GREEN}✅ Бот успешно перезапущен!${NC}"
     else
         echo -e "${RED}❌ Ошибка перезапуска. Пробуем пересоздать...${NC}"
-        $DOCKER_COMPOSE down && $DOCKER_COMPOSE up -d
+        "${DOCKER_COMPOSE[@]}" down && "${DOCKER_COMPOSE[@]}" up -d
     fi
 }
 
 cmd_logs() {
     echo -e "${CYAN}📜 Просмотр логов в реальном времени (Ctrl+C для выхода):${NC}"
     echo "----------------------------------------------------------"
-    $DOCKER_COMPOSE logs -f --tail=100
+    "${DOCKER_COMPOSE[@]}" logs -f --tail=100
 }
 
 cmd_backup() {
@@ -233,7 +233,7 @@ cmd_restore() {
         local ts
         ts=$(date +"%Y%m%d_%H%M%S")
         if [[ "$selected_backup" == *.db ]]; then
-            $DOCKER_COMPOSE stop >/dev/null 2>&1 || true
+            "${DOCKER_COMPOSE[@]}" stop >/dev/null 2>&1 || true
             if [ -f "$SCRIPT_DIR/data/database.db" ]; then
                 python3 -c "
 import sqlite3, sys
@@ -292,7 +292,7 @@ cmd_update() {
     fi
 
     echo -e "${YELLOW}2. Пересборка Docker-образа и перезапуск...${NC}"
-    $DOCKER_COMPOSE up -d --build
+    "${DOCKER_COMPOSE[@]}" up -d --build
     if [ $? -eq 0 ]; then
         echo -e "${GREEN}✅ Бот успешно обновлен и перезапущен!${NC}"
     else
@@ -314,7 +314,7 @@ cmd_uninstall() {
     fi
 
     echo -e "${YELLOW}1. Останавливаем и удаляем контейнер и образ Docker...${NC}"
-    $DOCKER_COMPOSE down --rmi local --remove-orphans
+    "${DOCKER_COMPOSE[@]}" down --rmi local --remove-orphans
 
     echo -e "${YELLOW}2. Удаляем глобальную команду santa...${NC}"
     if [ -e "/usr/local/bin/santa" ]; then

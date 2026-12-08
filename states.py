@@ -25,9 +25,6 @@ class SetDisplayName(StatesGroup):
 class AdminAddUser(StatesGroup):
     entering_user_id = State()
 
-class AdminRemoveUser(StatesGroup):
-    entering_user_id = State()
-
 class AdminSetParticipants(StatesGroup):
     entering_count = State()
 
@@ -47,7 +44,6 @@ class AdminNotifyAllUsers(StatesGroup):
     confirming = State()
 
 class AdminEditDisplayName(StatesGroup):
-    entering_user_id = State()
     entering_display_name = State()
 
 class AdminManualDistribution(StatesGroup):
@@ -58,10 +54,6 @@ class AdminNotifySelected(StatesGroup):
     selecting_users = State()
     entering_message = State()
     confirming = State()
-
-class AdminResetUserChanges(StatesGroup):
-    entering_user_id = State()
-    choosing_reset_type = State()
 
 class AdminDirectMessage(StatesGroup):
     entering_message = State()

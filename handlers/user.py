@@ -205,6 +205,7 @@ def format_help_text(time_left_msg: str, total_participants: int, is_command: bo
 @user_router.message(Command("help"))
 async def cmd_help(message: Message, state: FSMContext):
     """Показать справку по команде /help"""
+    await _release_pending_registration_key(state)
     await state.clear()
     _, time_left_msg = is_registration_open(await db.get_registration_deadline())
     total_participants = await db.get_total_participants()
@@ -214,6 +215,7 @@ async def cmd_help(message: Message, state: FSMContext):
 @user_router.callback_query(F.data == "help")
 async def show_help(callback: CallbackQuery, state: FSMContext):
     """Показать справку через инлайн-кнопку"""
+    await _release_pending_registration_key(state)
     await state.clear()
     _, time_left_msg = is_registration_open(await db.get_registration_deadline())
     total_participants = await db.get_total_participants()
@@ -224,6 +226,7 @@ async def show_help(callback: CallbackQuery, state: FSMContext):
 @user_router.callback_query(F.data == "myinfo")
 async def show_myinfo(callback: CallbackQuery, state: FSMContext):
     """Показать информацию о пользователе"""
+    await _release_pending_registration_key(state)
     await state.clear()
     
     user_data = await db.get_user(callback.from_user.id)
@@ -249,7 +252,8 @@ async def show_myinfo(callback: CallbackQuery, state: FSMContext):
     
     total_participants = await db.get_total_participants()
     
-    gender_str = "Мужской" if user_data.get('gender') == 'male' else "Женский"
+    gender_val = user_data.get('gender')
+    gender_str = "Мужской" if gender_val == 'male' else ("Женский" if gender_val == 'female' else "Не указан")
     gender_status = "Использована" if user_data.get('gender_changed') else "Доступна (1 раз)"
     
     display_name_safe = html.escape(user_data.get('display_name', 'Не указано'), quote=False)
@@ -311,11 +315,12 @@ async def show_myinfo(callback: CallbackQuery, state: FSMContext):
         progress = generate_progress_bar(count, total_participants)
         text += f"{E_HOURGLASS} <b>Статус:</b> ждём регистрации всех участников ({count}/{total_participants})\n   {progress}"
     
+    distribution_locked = bool(user_data.get('gift_to_user_id')) or await db.is_distribution_started()
     keyboard = InlineKeyboardBuilder()
-    if not user_data.get('gift_to_user_id'):
+    if not distribution_locked:
         keyboard.button(text="Изменить желание", callback_data="change_wish_menu", icon_custom_emoji_id=emoji_id("edit"))
         keyboard.button(text="Изменить пол", callback_data="change_gender_menu", icon_custom_emoji_id=emoji_id("repeat"))
-    else:
+    elif user_data.get('gift_to_user_id'):
         if await db.is_chat_enabled():
             keyboard.button(text="Спросить подопечного анонимно", callback_data="ask_receiver", icon_custom_emoji_id=emoji_id("new_message"))
     keyboard.button(text="Назад в меню", callback_data="back_to_main", icon_custom_emoji_id=emoji_id("back"))
@@ -441,24 +446,6 @@ async def back_to_display_name_input(callback: CallbackQuery, state: FSMContext)
     await state.set_state(Registration.entering_display_name)
     await callback.answer()
 
-@user_router.callback_query(Registration.choosing_gender, F.data == "back_to_main")
-async def back_from_gender(callback: CallbackQuery, state: FSMContext):
-    """Вернуться в главное меню из выбора пола"""
-    await _release_pending_registration_key(state)
-    await state.clear()
-    total_participants = await db.get_total_participants()
-    await callback.message.edit_text(
-        get_main_menu_text(
-            first_name=callback.from_user.first_name,
-            total_participants=total_participants,
-            registration_deadline=await db.get_registration_deadline(),
-            registered_count=await db.get_participants_count()
-        ),
-        reply_markup=get_start_keyboard(callback.from_user.id),
-        parse_mode="HTML"
-    )
-    await callback.answer()
-
 @user_router.message(Registration.entering_wish)
 async def process_wish(message: Message, state: FSMContext):
     """Обработка ввода желания"""
@@ -557,7 +544,7 @@ async def _complete_registration(
     keyboard.button(text="В главное меню", callback_data="back_to_main", icon_custom_emoji_id=emoji_id("back"))
     keyboard.adjust(1)
     
-    gender_str = "Мужской" if data['gender'] == 'male' else "Женский"
+    gender_str = "Мужской" if data['gender'] == 'male' else ("Женский" if data['gender'] == 'female' else "Не указан")
     links_formatted = format_wish_links(links_text)
     
     display_name_safe = html.escape(display_name, quote=False)
@@ -616,6 +603,13 @@ async def process_wish_link(message: Message, state: FSMContext, bot: Bot):
                     return
                 links.append(link)
         links_text = '\n'.join(links)
+        if len(links_text) > 1000:
+            await message.answer(
+                f"{E_CROSS} Суммарная длина ссылок слишком велика (максимум 1000 символов). Укажите меньше ссылок.",
+                reply_markup=get_wish_link_keyboard("back_to_wish_input"),
+                parse_mode="HTML"
+            )
+            return
     
     await _complete_registration(
         user_id=message.from_user.id,
@@ -678,8 +672,8 @@ async def change_wish_menu(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Вы уже использовали все 3 изменения желания", show_alert=True)
         return
     
-    if user_data.get('gift_to_user_id'):
-        await callback.answer("Нельзя менять желание после распределения", show_alert=True)
+    if user_data.get('gift_to_user_id') or await db.is_distribution_started():
+        await callback.answer("Нельзя менять желание после начала распределения", show_alert=True)
         return
     
     wish_link = user_data.get('wish_link', '')
@@ -752,6 +746,13 @@ async def process_new_wish_link(message: Message, state: FSMContext):
                     return
                 links.append(link)
         links_text = '\n'.join(links)
+        if len(links_text) > 1000:
+            await message.answer(
+                f"{E_CROSS} Суммарная длина ссылок слишком велика (максимум 1000 символов). Укажите меньше ссылок.",
+                reply_markup=get_wish_link_keyboard("change_wish_menu"),
+                parse_mode="HTML"
+            )
+            return
     
     data = await state.get_data()
     success = await db.update_wish(
@@ -825,11 +826,12 @@ async def change_gender_menu(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Вы уже использовали смену пола", show_alert=True)
         return
     
-    if user_data.get('gift_to_user_id'):
-        await callback.answer("Нельзя менять пол после распределения", show_alert=True)
+    if user_data.get('gift_to_user_id') or await db.is_distribution_started():
+        await callback.answer("Нельзя менять пол после начала распределения", show_alert=True)
         return
     
-    gender_text = "Мужской" if user_data['gender'] == 'male' else "Женский"
+    gender_val = user_data.get('gender')
+    gender_text = "Мужской" if gender_val == 'male' else ("Женский" if gender_val == 'female' else "Не указан")
     text = (
         f"{E_REPEAT} <b>Изменение пола</b>\n\n"
         f"{E_USER} <b>Ваше имя:</b> {html.escape(user_data.get('display_name') or 'Не указано', quote=False)}\n"

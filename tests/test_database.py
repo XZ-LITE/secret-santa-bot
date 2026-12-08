@@ -340,3 +340,67 @@ async def test_auto_backup_rotation(temp_db, tmp_path):
     assert manual_file.exists()
 
 
+@pytest.mark.asyncio
+async def test_manual_distribution_respects_exclusions_and_multi_node_deadlock(temp_db):
+    await temp_db.set_total_participants(4)
+    for uid in (1, 2, 3, 4):
+        key = await temp_db.generate_unique_key()
+        ok, _ = await temp_db.add_user(uid, f"u{uid}", "male", "Wish", "", key, f"U{uid}")
+        assert ok is True
+
+    # Запрещаем 1 -> 2 и 3 <-> 4 (остаётся 3 -> 1/2, 4 -> 1/2)
+    await temp_db.add_pair_exclusion(1, 2, mutual=False)
+    await temp_db.add_pair_exclusion(3, 4, mutual=True)
+
+    # Прямое нарушение исключения должно отклоняться
+    assert await temp_db.manual_distribution(1, 2) is False
+
+    # Если 1 -> 3 и 2 -> 4, то для 3 и 4 остаются только получатели 1 и 2 (валидно)
+    assert await temp_db.manual_distribution(1, 3) is True
+    assert await temp_db.manual_distribution(2, 4) is True
+    assert await temp_db.make_distribution() is True
+    assert await temp_db.is_distribution_done() is True
+
+    # Сбросим и проверим тупик на нескольких оставшихся узлах:
+    # При запрете 3 <-> 4 назначение 1 -> 2 сразу создаёт тупик (и 3, и 4 могут дарить только 1)
+    await temp_db.reset_distribution()
+    await temp_db.clear_pair_exclusions()
+    await temp_db.add_pair_exclusion(3, 4, mutual=True)
+    assert await temp_db.manual_distribution(1, 2) is False
+    # 1 -> 3 валидно, но следом 2 -> 1 оставляет (3, 4) -> (2, 4), где 4 не может дарить 4
+    assert await temp_db.manual_distribution(1, 3) is True
+    assert await temp_db.manual_distribution(2, 1) is False
+
+
+@pytest.mark.asyncio
+async def test_anonymous_rate_limit_includes_pending_notes(temp_db):
+    for i in range(5):
+        await temp_db.save_pending_note(f"n{i}", 10, 20, "question", f"Вопрос {i}")
+    assert await temp_db.check_anonymous_rate_limit(10, limit=5, window_seconds=60) is False
+    assert await temp_db.check_anonymous_rate_limit(20, limit=5, window_seconds=60) is True
+
+
+@pytest.mark.asyncio
+async def test_update_wish_and_gender_blocked_after_partial_distribution(temp_db):
+    await temp_db.set_total_participants(3)
+    for uid in (1, 2, 3):
+        key = await temp_db.generate_unique_key()
+        await temp_db.add_user(uid, f"u{uid}", "male", "Wish", "", key, f"U{uid}")
+
+    # 1 дарит 2, при этом у 2 gift_to_user_id ещё None
+    assert await temp_db.manual_distribution(1, 2) is True
+    assert await temp_db.update_wish(2, "New", "") is False
+    assert await temp_db.update_gender(2, "female") is False
+
+
+@pytest.mark.asyncio
+async def test_registration_deadline_persisted_on_init(temp_db):
+    await temp_db.init()
+    async with temp_db._get_conn() as conn:
+        cur = await conn.execute("SELECT value FROM settings WHERE key = 'registration_deadline'")
+        row = await cur.fetchone()
+        assert row is not None
+        assert row["value"]
+
+
+

@@ -4,6 +4,7 @@ import html
 import datetime
 import asyncio
 from aiogram import Router, F, Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, FSInputFile
 from aiogram.fsm.context import FSMContext
@@ -13,7 +14,6 @@ from config import ADMIN_IDS, GIFT_BUDGET
 from database import db
 from states import (
     AdminAddUser,
-    AdminRemoveUser,
     AdminSetParticipants,
     AdminSearchUser,
     AdminSetDeadline,
@@ -63,6 +63,23 @@ from services.notifications import notify_all_participants
 admin_router = Router(name="admin")
 admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 admin_router.message.filter((F.text == "/admin") | F.from_user.id.in_(ADMIN_IDS))
+
+
+async def _safe_edit_or_replace(callback: CallbackQuery, text: str, reply_markup=None) -> None:
+    """Редактирует текстовое сообщение или заменяет фото-сообщение новым текстовым"""
+    if callback.message.photo:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+        return
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        await callback.message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
 
 @admin_router.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
@@ -323,7 +340,7 @@ async def admin_add_user_process(message: Message, state: FSMContext):
             parse_mode="HTML"
         )
         return
-    elif user_input.isdigit():
+    elif user_input.isascii() and user_input.isdigit():
         user_id = int(user_input)
     else:
         await message.answer(f"{E_CROSS} Пожалуйста, введите числовой Telegram ID", parse_mode="HTML")
@@ -344,65 +361,6 @@ async def admin_add_user_process(message: Message, state: FSMContext):
             )
         else:
             await message.answer(f"{E_CROSS} Ошибка при добавлении пользователя", parse_mode="HTML")
-    
-    await state.clear()
-    keyboard = InlineKeyboardBuilder()
-    keyboard.button(text="Назад", callback_data="admin_manage_users", icon_custom_emoji_id=emoji_id("back"))
-    await message.answer("Выберите действие:", reply_markup=keyboard.as_markup(), parse_mode="HTML")
-
-@admin_router.callback_query(F.data == "admin_remove_user")
-async def admin_remove_user_menu(callback: CallbackQuery, state: FSMContext):
-    """Удаление участника"""
-    allowed_users = await db.get_allowed_users()
-    if not allowed_users:
-        await callback.message.edit_text(
-            f"{E_CROSS} Список участников пуст",
-            reply_markup=get_back_keyboard("admin_manage_users"),
-            parse_mode="HTML"
-        )
-        await callback.answer()
-        return
-    
-    text = f"{E_CROSS} <b>Удаление участника</b>\n\nТекущие участники:\n"
-    for i, user_id in enumerate(allowed_users[:20], 1):
-        text += f"{i}. ID: <code>{user_id}</code>\n"
-    if len(allowed_users) > 20:
-        text += f"... и еще {len(allowed_users) - 20}\n"
-    text += "\nОтправьте ID пользователя для удаления:"
-    
-    await callback.message.edit_text(text, reply_markup=get_back_keyboard("admin_manage_users"), parse_mode="HTML")
-    await state.set_state(AdminRemoveUser.entering_user_id)
-    await callback.answer()
-
-@admin_router.message(AdminRemoveUser.entering_user_id)
-async def admin_remove_user_process(message: Message, state: FSMContext):
-    """Обработка удаления пользователя"""
-    user_input = (message.text or "").strip()
-    if not user_input.isdigit():
-        await message.answer(f"{E_CROSS} Пожалуйста, введите числовой Telegram ID", parse_mode="HTML")
-        return
-    
-    user_id = int(user_input)
-    allowed_users = await db.get_allowed_users()
-    
-    if user_id not in allowed_users:
-        await message.answer(f"{E_CROSS} Пользователь с ID <code>{user_id}</code> не найден в списке", parse_mode="HTML")
-    elif user_id in ADMIN_IDS:
-        await message.answer(f"{E_CROSS} Нельзя удалить администратора!", parse_mode="HTML")
-    else:
-        success = await db.remove_allowed_user(user_id)
-        if success:
-            await message.answer(
-                f"{E_CHECK} Пользователь с ID <code>{user_id}</code> успешно удален!\n"
-                f"Также удалены все его данные о регистрации и желаниях.",
-                parse_mode="HTML"
-            )
-        else:
-            await message.answer(
-                f"{E_CROSS} Нельзя удалить зарегистрированного участника после начала распределения. "
-                "Сначала сбросьте распределение.",
-                parse_mode="HTML"
-            )
     
     await state.clear()
     keyboard = InlineKeyboardBuilder()
@@ -506,10 +464,10 @@ async def admin_user_view(callback: CallbackQuery, state: FSMContext):
         is_registered=is_registered,
         all_users=all_users
     )
-    await callback.message.edit_text(
+    await _safe_edit_or_replace(
+        callback,
         text,
         reply_markup=get_admin_user_card_keyboard(uid, is_registered=is_registered),
-        parse_mode="HTML"
     )
     await callback.answer()
 
@@ -650,7 +608,7 @@ async def admin_user_msg_send(message: Message, state: FSMContext):
         await state.clear()
         return
     
-    await prepare_and_show_broadcast_preview(
+    if await prepare_and_show_broadcast_preview(
         message=message,
         state=state,
         recipient_ids=[int(uid)],
@@ -658,8 +616,8 @@ async def admin_user_msg_send(message: Message, state: FSMContext):
         header=f"{E_MESSAGE} <b>Личное сообщение от организатора Тайного Санты:</b>",
         cancel_callback=f"admin_user_view_{uid}",
         back_state=AdminDirectMessage.entering_message
-    )
-    await state.set_state(AdminDirectMessage.confirming)
+    ):
+        await state.set_state(AdminDirectMessage.confirming)
 
 @admin_router.callback_query(F.data.startswith("admin_user_del_confirm_"))
 async def admin_user_del_confirm(callback: CallbackQuery):
@@ -745,7 +703,7 @@ async def admin_set_participants_menu(callback: CallbackQuery, state: FSMContext
 async def admin_set_participants_process(message: Message, state: FSMContext):
     """Обработка установки количества участников"""
     user_input = (message.text or "").strip()
-    if not user_input.isdigit():
+    if not (user_input.isascii() and user_input.isdigit()):
         await message.answer(f"{E_CROSS} Пожалуйста, введите число", parse_mode="HTML")
         return
     
@@ -870,13 +828,13 @@ async def admin_export_excel(callback: CallbackQuery, bot: Bot):
             pass
         await callback.message.edit_text(
             f"{E_CHECK} Данные успешно экспортированы в Excel!",
-            reply_markup=get_back_keyboard("admin_manage_users"),
+            reply_markup=get_back_keyboard("admin_panel"),
             parse_mode="HTML"
         )
     except Exception as e:
         await callback.message.edit_text(
             f"{E_CROSS} Ошибка при экспорте в Excel: {html.escape(str(e), quote=False)}",
-            reply_markup=get_back_keyboard("admin_manage_users"),
+            reply_markup=get_back_keyboard("admin_panel"),
             parse_mode="HTML"
         )
     
@@ -899,13 +857,13 @@ async def admin_backup(callback: CallbackQuery, bot: Bot):
         )
         await callback.message.edit_text(
             f"{E_CHECK} Резервная копия успешно создана и отправлена!",
-            reply_markup=get_back_keyboard("admin_manage_users"),
+            reply_markup=get_back_keyboard("admin_panel"),
             parse_mode="HTML"
         )
     except Exception as e:
         await callback.message.edit_text(
             f"{E_CROSS} Ошибка при создании резервной копии: {html.escape(str(e), quote=False)}",
-            reply_markup=get_back_keyboard("admin_manage_users"),
+            reply_markup=get_back_keyboard("admin_panel"),
             parse_mode="HTML"
         )
     
@@ -1059,7 +1017,10 @@ async def admin_set_deadline_date(message: Message, state: FSMContext):
     """Обработка ввода даты дедлайна"""
     date_str = (message.text or "").strip()
     try:
-        day, month, year = map(int, date_str.split('.'))
+        parts = date_str.split('.')
+        if len(parts) != 3 or len(parts[2]) != 4:
+            raise ValueError("invalid date format")
+        day, month, year = map(int, parts)
         date = datetime.datetime(year, month, day)
         await state.update_data(date=date)
         await message.answer(
@@ -1182,7 +1143,7 @@ async def admin_broadcasts_menu(callback: CallbackQuery, state: FSMContext):
         f"• Еще не зарегистрировались: <b>{max(0, unregistered_count)}</b>\n\n"
         f"Выберите тип сообщения или рассылки:"
     )
-    await callback.message.edit_text(text, reply_markup=get_admin_broadcasts_keyboard(), parse_mode="HTML")
+    await _safe_edit_or_replace(callback, text, reply_markup=get_admin_broadcasts_keyboard())
     await callback.answer()
 
 @admin_router.callback_query(F.data == "admin_distribute")
@@ -1263,9 +1224,18 @@ async def admin_manual_distribute_menu(callback: CallbackQuery, state: FSMContex
         f"• Осталось получателей: <b>{len(remaining_receivers)}</b>\n\n"
         "Выберите дарителя (кто будет дарить подарок):"
     )
-    await callback.message.edit_text(status_text, reply_markup=get_users_keyboard(available_givers, "giver_"), parse_mode="HTML")
+    await callback.message.edit_text(status_text, reply_markup=get_users_keyboard(available_givers, "giver_", page=0), parse_mode="HTML")
     await state.set_state(AdminManualDistribution.selecting_giver)
-    await state.update_data(users=users)
+    await state.update_data(users=users, available_givers=available_givers)
+    await callback.answer()
+
+@admin_router.callback_query(AdminManualDistribution.selecting_giver, F.data.startswith("giver_page_"))
+async def admin_manual_distribute_giver_page(callback: CallbackQuery, state: FSMContext):
+    """Пагинация списка дарителей при ручном распределении"""
+    page = int(callback.data.replace("giver_page_", ""))
+    state_data = await state.get_data()
+    available_givers = state_data.get("available_givers", {})
+    await callback.message.edit_reply_markup(reply_markup=get_users_keyboard(available_givers, "giver_", page=page))
     await callback.answer()
 
 @admin_router.callback_query(AdminManualDistribution.selecting_giver, F.data.startswith("giver_"))
@@ -1284,38 +1254,43 @@ async def admin_manual_distribute_select_giver(callback: CallbackQuery, state: F
         if uid == giver_id_str:
             continue
         is_receiving = any(other.get('gift_to_user_id') == int(uid) for other in users.values())
-        if not is_receiving:
-            if (giver_id, int(uid)) in exclusions:
-                udata_copy = dict(udata)
-                base_name = udata.get("display_name") or udata.get("username") or f"ID {uid}"
-                udata_copy["display_name"] = f"{base_name} [исключение]"
-                available_receivers[uid] = udata_copy
-            else:
-                available_receivers[uid] = udata
+        if not is_receiving and (giver_id, int(uid)) not in exclusions:
+            available_receivers[uid] = udata
     
     giver_data = users.get(giver_id_str, {})
     giver_name = html.escape(giver_data.get("display_name") or giver_data.get("username") or f"ID {giver_id}", quote=False)
     
     if not available_receivers:
         await callback.message.edit_text(
-            f"{E_CROSS} Нет доступных получателей для <b>{giver_name}</b>.",
-            reply_markup=get_distribution_confirmation_keyboard(),
+            f"{E_CROSS} Нет доступных получателей для <b>{giver_name}</b> (с учётом исключений).",
+            reply_markup=get_back_keyboard("admin_manual_distribute"),
             parse_mode="HTML"
         )
         await callback.answer()
         return
     
+    await state.update_data(available_receivers=available_receivers)
     await callback.message.edit_text(
         f"{E_PUZZLE} <b>Ручное распределение</b>\n\nДаритель: <b>{giver_name}</b> (<code>ID: {giver_id}</code>)\n\nВыберите получателя:",
-        reply_markup=get_users_keyboard(available_receivers, "receiver_"),
+        reply_markup=get_users_keyboard(available_receivers, "receiver_", page=0),
         parse_mode="HTML"
     )
     await state.set_state(AdminManualDistribution.selecting_receiver)
     await callback.answer()
 
+@admin_router.callback_query(AdminManualDistribution.selecting_receiver, F.data.startswith("receiver_page_"))
+async def admin_manual_distribute_receiver_page(callback: CallbackQuery, state: FSMContext):
+    """Пагинация списка получателей при ручном распределении"""
+    page = int(callback.data.replace("receiver_page_", ""))
+    state_data = await state.get_data()
+    available_receivers = state_data.get("available_receivers", {})
+    await callback.message.edit_reply_markup(reply_markup=get_users_keyboard(available_receivers, "receiver_", page=page))
+    await callback.answer()
+
 @admin_router.callback_query(F.data == "confirm_mixed_distribution")
-async def confirm_mixed_distribution(callback: CallbackQuery, bot: Bot):
+async def confirm_mixed_distribution(callback: CallbackQuery, state: FSMContext, bot: Bot):
     """Подтверждение смешанного распределения"""
+    await state.clear()
     success = await db.make_distribution()
     if success:
         await callback.message.edit_text(
@@ -1369,7 +1344,7 @@ async def admin_manual_distribute_select_receiver(callback: CallbackQuery, state
             keyboard = InlineKeyboardBuilder()
             keyboard.button(text="Продолжить ручное распределение", icon_custom_emoji_id=emoji_id("puzzle"), callback_data="admin_manual_distribute")
             if len(remaining_givers) > 1:
-                keyboard.button(text="Распределить оставшихся автоматически", icon_custom_emoji_id=emoji_id("dice"), callback_data="admin_distribute")
+                keyboard.button(text="Распределить оставшихся автоматически", icon_custom_emoji_id=emoji_id("dice"), callback_data="confirm_mixed_distribution")
             keyboard.button(text="В админ-панель", icon_custom_emoji_id=emoji_id("back"), callback_data="admin_panel")
             keyboard.adjust(1)
             await callback.message.edit_text(status_text, reply_markup=keyboard.as_markup(), parse_mode="HTML")
@@ -1402,6 +1377,26 @@ async def admin_manual_distribute_select_receiver(callback: CallbackQuery, state
     await state.clear()
     await callback.answer()
 
+@admin_router.callback_query(F.data == "admin_reset_distribution_confirm")
+async def admin_reset_distribution_confirm(callback: CallbackQuery):
+    """Запрос подтверждения сброса распределения"""
+    if not await db.is_distribution_started():
+        await callback.answer("Распределение ещё не проводилось.", show_alert=True)
+        return
+
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="Да, сбросить распределение", icon_custom_emoji_id=emoji_id("trash"), callback_data="admin_reset_distribution")
+    keyboard.button(text="Отмена", icon_custom_emoji_id=emoji_id("back"), callback_data="admin_distribution_menu")
+    keyboard.adjust(1)
+    await callback.message.edit_text(
+        f"{E_WARNING} <b>Подтверждение сброса распределения</b>\n\n"
+        f"Все текущие пары, ручные назначения и очередь записок будут удалены.\n"
+        f"Вы уверены, что хотите сбросить распределение?",
+        reply_markup=keyboard.as_markup(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
 @admin_router.callback_query(F.data == "admin_reset_distribution")
 async def admin_reset_distribution(callback: CallbackQuery):
     """Сброс распределения"""
@@ -1420,7 +1415,7 @@ async def admin_reset_distribution(callback: CallbackQuery):
 # Исключения пар при жеребьёвке
 # -------------------------------------------------------------
 
-async def _render_exclusions_menu(callback: CallbackQuery, state: FSMContext):
+async def _render_exclusions_menu(callback: CallbackQuery, state: FSMContext, page: int = 0):
     await state.clear()
     exclusions = await db.get_pair_exclusions()
     users_map = await db.get_all_users()
@@ -1437,7 +1432,7 @@ async def _render_exclusions_menu(callback: CallbackQuery, state: FSMContext):
 
     await callback.message.edit_text(
         text,
-        reply_markup=get_admin_exclusions_keyboard(exclusions, users_map),
+        reply_markup=get_admin_exclusions_keyboard(exclusions, users_map, page=page),
         parse_mode="HTML"
     )
     await callback.answer()
@@ -1446,7 +1441,14 @@ async def _render_exclusions_menu(callback: CallbackQuery, state: FSMContext):
 @admin_router.callback_query(F.data == "admin_exclusions_menu")
 async def admin_exclusions_menu(callback: CallbackQuery, state: FSMContext):
     """Меню управления исключениями пар"""
-    await _render_exclusions_menu(callback, state)
+    await _render_exclusions_menu(callback, state, page=0)
+
+
+@admin_router.callback_query(F.data.startswith("admin_excl_page_"))
+async def admin_exclusions_page(callback: CallbackQuery, state: FSMContext):
+    """Пагинация списка исключений пар"""
+    page = int(callback.data.replace("admin_excl_page_", ""))
+    await _render_exclusions_menu(callback, state, page=page)
 
 
 @admin_router.callback_query(F.data == "admin_excl_add")
@@ -1457,11 +1459,24 @@ async def admin_excl_add(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Нужно минимум 2 зарегистрированных участника", show_alert=True)
         return
     await state.set_state(AdminPairExclusions.selecting_first)
+    await state.update_data(excl_users=users)
     await callback.message.edit_text(
         f"{E_BAN} <b>Новое исключение пары (шаг 1/3)</b>\n\n"
         f"Выберите первого участника (дарителя):",
-        reply_markup=get_users_keyboard(users, "excl_u1_", "admin_exclusions_menu"),
+        reply_markup=get_users_keyboard(users, "excl_u1_", "admin_exclusions_menu", page=0),
         parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(AdminPairExclusions.selecting_first, F.data.startswith("excl_u1_page_"))
+async def admin_excl_first_page(callback: CallbackQuery, state: FSMContext):
+    """Пагинация выбора первого участника для исключения"""
+    page = int(callback.data.replace("excl_u1_page_", ""))
+    data = await state.get_data()
+    users = data.get("excl_users") or await db.get_all_users()
+    await callback.message.edit_reply_markup(
+        reply_markup=get_users_keyboard(users, "excl_u1_", "admin_exclusions_menu", page=page)
     )
     await callback.answer()
 
@@ -1479,14 +1494,26 @@ async def admin_excl_select_first(callback: CallbackQuery, state: FSMContext):
 
     u1_data = users.get(u1_str, {})
     u1_name = html.escape(u1_data.get("display_name") or u1_data.get("username") or f"ID {u1}", quote=False)
-    await state.update_data(excl_u1=u1)
+    await state.update_data(excl_u1=u1, excl_other_users=other_users)
     await state.set_state(AdminPairExclusions.selecting_second)
     await callback.message.edit_text(
         f"{E_BAN} <b>Новое исключение пары (шаг 2/3)</b>\n\n"
         f"• Первый участник: <b>{u1_name}</b>\n\n"
         f"Выберите второго участника:",
-        reply_markup=get_users_keyboard(other_users, "excl_u2_", "admin_exclusions_menu"),
+        reply_markup=get_users_keyboard(other_users, "excl_u2_", "admin_exclusions_menu", page=0),
         parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(AdminPairExclusions.selecting_second, F.data.startswith("excl_u2_page_"))
+async def admin_excl_second_page(callback: CallbackQuery, state: FSMContext):
+    """Пагинация выбора второго участника для исключения"""
+    page = int(callback.data.replace("excl_u2_page_", ""))
+    data = await state.get_data()
+    other_users = data.get("excl_other_users", {})
+    await callback.message.edit_reply_markup(
+        reply_markup=get_users_keyboard(other_users, "excl_u2_", "admin_exclusions_menu", page=page)
     )
     await callback.answer()
 
@@ -1575,7 +1602,7 @@ async def prepare_and_show_broadcast_preview(
     header: str,
     cancel_callback: str,
     back_state
-):
+) -> bool:
     """Формирует и отправляет карточку предпросмотра рассылки администратору"""
     if message.photo:
         raw_html = message.html_caption or ""
@@ -1589,7 +1616,7 @@ async def prepare_and_show_broadcast_preview(
             f"{E_WARNING} Пожалуйста, отправьте текст сообщения или фотографию с описанием.",
             parse_mode="HTML"
         )
-        return
+        return False
 
     # Проверка лимитов длины Telegram
     if photo_id and len(raw_html) > 1024:
@@ -1597,13 +1624,13 @@ async def prepare_and_show_broadcast_preview(
             f"{E_CROSS} Подпись к фотографии слишком длинная ({len(raw_html)}/1024 симв.). Пожалуйста, сократите текст.",
             parse_mode="HTML"
         )
-        return
+        return False
     elif not photo_id and len(raw_html) > 4000:
         await message.answer(
             f"{E_CROSS} Сообщение слишком длинное ({len(raw_html)}/4000 симв.). Пожалуйста, сократите текст.",
             parse_mode="HTML"
         )
-        return
+        return False
 
     rendered_body = render_text_with_custom_emojis(raw_html)
     final_message_text = f"{header}\n\n{rendered_body}" if header else rendered_body
@@ -1614,13 +1641,13 @@ async def prepare_and_show_broadcast_preview(
             f"{E_CROSS} Подпись к фотографии вместе с заголовком слишком длинная ({len(final_message_text)}/1024 симв.). Пожалуйста, сократите текст.",
             parse_mode="HTML"
         )
-        return
+        return False
     elif not photo_id and len(final_message_text) > 4096:
         await message.answer(
             f"{E_CROSS} Сообщение вместе с заголовком слишком длинное ({len(final_message_text)}/4096 симв.). Пожалуйста, сократите текст.",
             parse_mode="HTML"
         )
-        return
+        return False
 
     await state.update_data(
         broadcast_recipient_ids=recipient_ids,
@@ -1664,6 +1691,7 @@ async def prepare_and_show_broadcast_preview(
             reply_markup=preview_kb,
             parse_mode="HTML"
         )
+    return True
 
 @admin_router.callback_query(F.data == "admin_notify_all")
 async def admin_notify_all_menu(callback: CallbackQuery, state: FSMContext):
@@ -1696,7 +1724,7 @@ async def admin_notify_all_process(message: Message, state: FSMContext):
         return
     
     recipient_ids = [int(uid) for uid in users.keys()]
-    await prepare_and_show_broadcast_preview(
+    if await prepare_and_show_broadcast_preview(
         message=message,
         state=state,
         recipient_ids=recipient_ids,
@@ -1704,8 +1732,8 @@ async def admin_notify_all_process(message: Message, state: FSMContext):
         header=f"{E_MEGAPHONE} <b>Сообщение от организаторов Тайного Санты:</b>",
         cancel_callback="admin_broadcasts_menu",
         back_state=AdminNotifyAll.entering_message
-    )
-    await state.set_state(AdminNotifyAll.confirming)
+    ):
+        await state.set_state(AdminNotifyAll.confirming)
 
 @admin_router.callback_query(F.data == "admin_notify_all_users")
 async def admin_notify_all_users_menu(callback: CallbackQuery, state: FSMContext):
@@ -1737,7 +1765,7 @@ async def admin_notify_all_users_process(message: Message, state: FSMContext):
         await state.clear()
         return
     
-    await prepare_and_show_broadcast_preview(
+    if await prepare_and_show_broadcast_preview(
         message=message,
         state=state,
         recipient_ids=allowed_users,
@@ -1745,8 +1773,8 @@ async def admin_notify_all_users_process(message: Message, state: FSMContext):
         header=f"{E_BROADCAST} <b>Сообщение от организаторов Тайного Санты:</b>",
         cancel_callback="admin_broadcasts_menu",
         back_state=AdminNotifyAllUsers.entering_message
-    )
-    await state.set_state(AdminNotifyAllUsers.confirming)
+    ):
+        await state.set_state(AdminNotifyAllUsers.confirming)
 
 @admin_router.callback_query(F.data == "admin_notify_selected")
 async def admin_notify_selected_menu(callback: CallbackQuery, state: FSMContext):
@@ -1756,16 +1784,29 @@ async def admin_notify_selected_menu(callback: CallbackQuery, state: FSMContext)
     
     for uid in allowed_users:
         if str(uid) not in users:
-            users[str(uid)] = {"username": f"ID {uid}", "display_name": "", "registered": False}
+            users[str(uid)] = {"username": "", "display_name": "", "registered": False}
     
-    await state.update_data(selected_users=[], users=users)
-    await callback.message.edit_text(
+    await state.update_data(selected_users=[], users=users, select_page=0)
+    await _safe_edit_or_replace(
+        callback,
         f"{E_MESSAGE} <b>Выберите пользователей для рассылки:</b>\n\n"
         f"Нажимайте на кнопки участников, чтобы отметить получателей:",
-        reply_markup=get_multi_select_keyboard(users, [], "admin_broadcasts_menu"),
-        parse_mode="HTML"
+        reply_markup=get_multi_select_keyboard(users, [], "admin_broadcasts_menu", page=0),
     )
     await state.set_state(AdminNotifySelected.selecting_users)
+    await callback.answer()
+
+@admin_router.callback_query(AdminNotifySelected.selecting_users, F.data.startswith("select_page_"))
+async def admin_notify_selected_page(callback: CallbackQuery, state: FSMContext):
+    """Пагинация списка выбора получателей рассылки"""
+    page = int(callback.data.replace("select_page_", ""))
+    state_data = await state.get_data()
+    selected_users = state_data.get("selected_users", [])
+    users = state_data.get("users", {})
+    await state.update_data(select_page=page)
+    await callback.message.edit_reply_markup(
+        reply_markup=get_multi_select_keyboard(users, selected_users, "admin_broadcasts_menu", page=page)
+    )
     await callback.answer()
 
 @admin_router.callback_query(AdminNotifySelected.selecting_users, F.data.startswith("select_"))
@@ -1775,6 +1816,7 @@ async def admin_notify_selected_toggle(callback: CallbackQuery, state: FSMContex
     state_data = await state.get_data()
     selected_users = state_data.get("selected_users", [])
     users = state_data.get("users", {})
+    page = state_data.get("select_page", 0)
     
     if user_id_str in selected_users:
         selected_users.remove(user_id_str)
@@ -1785,7 +1827,7 @@ async def admin_notify_selected_toggle(callback: CallbackQuery, state: FSMContex
     await callback.message.edit_text(
         f"{E_MESSAGE} <b>Выберите пользователей для рассылки:</b>\n\n"
         f"{E_CHECK} Отмечено получателей: <b>{len(selected_users)}</b> чел.",
-        reply_markup=get_multi_select_keyboard(users, selected_users, "admin_broadcasts_menu"),
+        reply_markup=get_multi_select_keyboard(users, selected_users, "admin_broadcasts_menu", page=page),
         parse_mode="HTML"
     )
     await callback.answer()
@@ -1823,7 +1865,7 @@ async def admin_notify_selected_process(message: Message, state: FSMContext):
         return
     
     recipient_ids = [int(uid) for uid in selected_users]
-    await prepare_and_show_broadcast_preview(
+    if await prepare_and_show_broadcast_preview(
         message=message,
         state=state,
         recipient_ids=recipient_ids,
@@ -1831,8 +1873,8 @@ async def admin_notify_selected_process(message: Message, state: FSMContext):
         header=f"{E_MESSAGE} <b>Сообщение от организаторов Тайного Санты:</b>",
         cancel_callback="admin_notify_selected",
         back_state=AdminNotifySelected.entering_message
-    )
-    await state.set_state(AdminNotifySelected.confirming)
+    ):
+        await state.set_state(AdminNotifySelected.confirming)
 
 @admin_router.callback_query(F.data == "broadcast_confirm_send")
 async def broadcast_confirm_send_handler(callback: CallbackQuery, state: FSMContext, bot: Bot):
@@ -1900,8 +1942,12 @@ async def broadcast_edit_text_handler(callback: CallbackQuery, state: FSMContext
     cancel_callback = state_data.get("broadcast_cancel_callback", "admin_broadcasts_menu")
     target_desc = state_data.get("broadcast_target_desc", "")
 
-    if back_state:
-        await state.set_state(back_state)
+    if not back_state:
+        await callback.answer("Данные рассылки устарели или не найдены", show_alert=True)
+        await state.clear()
+        return
+
+    await state.set_state(back_state)
 
     await callback.message.answer(
         f"{E_EDIT} <b>Редактирование сообщения</b>\n\n"
@@ -2047,20 +2093,26 @@ async def admin_approve_note(callback: CallbackQuery, bot: Bot):
                 parse_mode="HTML"
             )
             
-    await db.save_anonymous_note(
-        from_user_id=sender_id,
-        to_user_id=target_id,
-        note_type=note_type,
-        text=text_content
-    )
-    await db.increment_notes_stat("approved")
-    
+    if success:
+        await db.save_anonymous_note(
+            from_user_id=sender_id,
+            to_user_id=target_id,
+            note_type=note_type,
+            text=text_content
+        )
+        await db.increment_notes_stat("approved")
+        status_suffix = f"\n\n{E_CHECK} <b>Одобрено администратором {admin_signature}</b>"
+        answer_text = "Записка успешно одобрена и доставлена!"
+    else:
+        status_suffix = f"\n\n{E_WARNING} <b>Одобрено {admin_signature}, но не доставлено (получатель недоступен)</b>"
+        answer_text = "Записка одобрена, но получатель недоступен."
+
     try:
-        new_text = callback.message.html_text + f"\n\n{E_CHECK} <b>Одобрено администратором {admin_signature}</b>"
+        new_text = callback.message.html_text + status_suffix
         await callback.message.edit_text(new_text, reply_markup=None, parse_mode="HTML")
     except Exception:
         pass
-    await callback.answer("Записка успешно одобрена и доставлена!")
+    await callback.answer(answer_text)
 
 @admin_router.callback_query(F.data.startswith("mod_rejl_"))
 async def admin_reject_note(callback: CallbackQuery, bot: Bot):
@@ -2130,6 +2182,9 @@ async def admin_reveal_confirm(callback: CallbackQuery):
 @admin_router.callback_query(F.data == "admin_reveal_do")
 async def admin_reveal_do(callback: CallbackQuery, bot: Bot):
     """Выполнение рассылки раскрытия тайн Санты"""
+    if not await db.is_distribution_done():
+        await callback.answer("Распределение ещё не проведено!", show_alert=True)
+        return
     if await db.is_reveal_done():
         await callback.answer("Тайна уже раскрыта!", show_alert=True)
         return
